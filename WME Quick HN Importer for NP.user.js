@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Quick HN Importer for NP
 // @namespace    https://greasyfork.org/users/1087400
-// @version      1.2.7.7
+// @version      1.2.7.8
 // @description  Quickly add house numbers based on open data sources of house numbers. Supports loading from URLs and file formats: GeoJSON, KML, KMZ, GML, GPX, WKT, ZIP (Shapefile)
 // @author       kid4rm90s
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -2476,7 +2476,7 @@ function init() {
     } else {
       let streetIds = [];
       segmentSelection.ids.map((segmentId) => wmeSDK.DataModel.Segments.getById({ segmentId: segmentId })).filter(x => x).forEach((segment) => streetIds.push(segment.primaryStreetId, ...segment.alternateStreetIds));
-      selectedStreetNames = streetIds.filter(x => x).map((streetId) => wmeSDK.DataModel.Streets.getById({ streetId: streetId })?.name.toLowerCase()).filter(x => x);
+      selectedStreetNames = streetIds.filter(x => x).map((streetId) => wmeSDK.DataModel.Streets.getById({ streetId: streetId })?.name?.toLowerCase()).filter(x => x);
     }
     updateLayer();
   };
@@ -2506,7 +2506,10 @@ function init() {
           log("Housenumber " + segmentHouseNumber + " could not be matched to segment via the API. Weird, but no blocker");
           return;
         }
-        [ segment.primaryStreetId, ... segment.alternateStreetIds ].map(streetId => wmeSDK.DataModel.Streets.getById({ streetId: streetId }).name).forEach(streetName => {
+        [ segment.primaryStreetId, ... segment.alternateStreetIds ].map(streetId => wmeSDK.DataModel.Streets.getById({ streetId: streetId })?.name).forEach(streetName => {
+          if (streetName == null) {
+            return;
+          }
           const normalizedStreet = normalizeNepalStreetName(streetName).toLowerCase();
           if (!streetNumbers.has(normalizedStreet)) {
             streetNumbers.set(normalizedStreet, new Set());
