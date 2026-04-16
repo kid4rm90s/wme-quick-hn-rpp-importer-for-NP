@@ -1871,7 +1871,7 @@ function createFileUploadUI() {
     // Create container for the tab content
     const container = document.createElement('div');
     container.id = 'qhni-file-upload-container';
-    container.style.cssText = 'padding: 15px; font-family: Arial, sans-serif;';
+    container.style.cssText = 'padding: auto; font-family: Arial, sans-serif;';
 
     const title = document.createElement('div');
     title.textContent = 'Quick HN Importer for NP';
