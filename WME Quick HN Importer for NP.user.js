@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Quick HN Importer for NP
 // @namespace    https://greasyfork.org/users/1087400
-// @version      1.2.7.8
+// @version      1.2.8.5
 // @description  Quickly add house numbers based on open data sources of house numbers. Supports loading from URLs and file formats: GeoJSON, KML, KMZ, GML, GPX, WKT, ZIP (Shapefile)
 // @author       kid4rm90s
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -19,20 +19,24 @@
 // @require      https://update.greasyfork.org/scripts/526229/GeoGMLer.js
 // @require      https://update.greasyfork.org/scripts/526996/GeoSHPer.js
 // @require      https://update.greasyfork.org/scripts/560385/WazeToastr.js
+// @require      https://update.greasyfork.org/scripts/597539/WME%20Key%20Codes.js
 // @require https://update.greasyfork.org/scripts/565546/Preeti%20to%20Unicode%20Converter.js
 // @downloadURL https://update.greasyfork.org/scripts/566190/WME%20Quick%20HN%20Importer%20for%20NP.user.js
 // @updateURL https://update.greasyfork.org/scripts/566190/WME%20Quick%20HN%20Importer%20for%20NP.meta.js
 
 // ==/UserScript==
 
-/* global getWmeSdk, turf, proj4, WazeToastr */
+/* global getWmeSdk, turf, proj4, WazeToastr, WMEKeyCodes, GeoKMLer, GeoKMZer, GeoWKTer, GeoGPXer, GeoGMLer, GeoSHPer, preeti, GM_info, GM_xmlhttpRequest, unsafeWindow */
 // Original Author: Glodenox (https://greasyfork.org/en/scripts/421430-wme-quick-hn-importer) and JS55CT for WME GEOFILE (https://greasyfork.org/en/scripts/540764-wme-geofile) script. Modified by kid4rm90s for Quick HN Importer for Nepal with additional features.
 (function main() {
   ('use strict');
-  const updateMessage = `<strong>✨New in v1.2.7.6:</strong><br>
-- 🧰Now it matches Road with Rd and Saraswoti with Saraswati.<br>
-- 🧹Improved street name normalization for better matching with Waze data.<br>
-- Minor bug fixes<br>
+  const updateMessage = `<strong>✨New in v1.2.8.0:</strong><br>
+- ⚡Migrated to WME SDK async mode (<code>mode: 'async'</code>) and removed all legacy <code>W.model</code> usage via <code>fetchHouseNumbers</code>.<br>
+- 🏡Added RPP support: toggle between <b>HN Mode</b> and <b>RPP Mode</b> from the sidebar or via a custom WME shortcut key, plus automatic RPP duplicate detection.<br>
+- 🎨Redesigned sidebar, offset dialog, and import modal with WME light/dark theme tokens.<br>
+- ⌨️Integrated <code>WME Key Codes</code> (default shortcut unassigned so you can set your own in WME Settings).<br>
+- 📦Improved KML/KMZ/GML/GPX and multi-shapefile ZIP parsing with updated Geo* libraries.<br>
+- 🧹Fixed street name normalization consistency for highlighting &amp; autocomplete.<br>
 <br>
 <strong>If you like this script, please consider rating it on GreasyFork!</strong>`;
   const scriptName = GM_info.script.name;
@@ -42,7 +46,6 @@
 
 let wmeSDK;
 const LAYER_NAME = 'Quick HN importer for NP';
-const SHORTCUT_ID = 'quickhnimporterfornp';
 let db; // IndexedDB database instance
 let debug = false; // Enable debug logging
 
@@ -63,7 +66,7 @@ let cleanup = {
     }
   },
   
-  all: () => {
+  all: async () => {
     // Clean up all event listeners
     cleanup.eventCleanups.forEach(fn => {
       try {
@@ -100,13 +103,20 @@ let cleanup = {
       try {
         wmeSDK.Events.stopDataModelEventsTracking({ dataModelName: "streets" });
       } catch (e) {}
+      try {
+        wmeSDK.Events.stopDataModelEventsTracking({ dataModelName: "venues" });
+      } catch (e) {}
+
+      try {
+        await wmeSDK.LayerSwitcher.removeLayerCheckbox({ name: LAYER_NAME });
+      } catch (e) {}
     }
     
     // Clear Repository cache
-    Repository.clearAll();
+    await Repository.clearAll();
     
-    // Deactivate shortcuts
-    Shortcut.deactivate();
+    // Save and deactivate shortcuts
+    await Shortcut.deactivate();
   }
 };
 
@@ -142,7 +152,7 @@ const addToCacheStreetPair = (originalStreet, targetStreet, durationMinutes) => 
 };
 
 (unsafeWindow || window).SDK_INITIALIZED.then(async () => {
-  wmeSDK = getWmeSdk({ scriptId: "quick-hn-importer-for-np", scriptName: "Quick HN Importer for NP"});
+  wmeSDK = getWmeSdk({ scriptId: "quick-hn-importer-for-np", scriptName: "Quick HN Importer for NP", mode: "async" });
   let loadResult = { loaded: false, count: 0 };
   let urlLoadResult = { loaded: false, count: 0 };
   
@@ -159,15 +169,17 @@ const addToCacheStreetPair = (originalStreet, targetStreet, durationMinutes) => 
     log('Error initializing database: ' + error);
   }
   
-  wmeSDK.Events.once({ eventName: "wme-ready" }).then(() => {
-    init();
+  const onWmeReady = async () => {
+    await init();
     // If features were loaded, trigger layer update after init completes
     const totalCount = loadResult.count + urlLoadResult.count;
     if (totalCount > 0) {
       log(`Triggering layer update for ${totalCount} restored features (file: ${loadResult.count}, url: ${urlLoadResult.count})`);
-      setTimeout(() => {
-        const zoomLevel = wmeSDK.Map.getZoomLevel();
-        const houseNumbersVisible = wmeSDK.Map.isLayerVisible({ layerName: "house_numbers"});
+      setTimeout(async () => {
+        const [zoomLevel, houseNumbersVisible] = await Promise.all([
+          wmeSDK.Map.getZoomLevel(),
+          wmeSDK.Map.isLayerVisible({ layerName: "house_numbers" })
+        ]);
         
         let message = '';
         if (loadResult.count > 0 && urlLoadResult.count > 0) {
@@ -189,19 +201,267 @@ const addToCacheStreetPair = (originalStreet, targetStreet, durationMinutes) => 
         } else {
           log(`Data Restored: ${message}`);
         }
-        updateLayer();
+        await updateLayer();
       }, 1500);
     }
-  });
+  };
+
+  if (await wmeSDK.State.isReady()) {
+    await onWmeReady();
+  } else {
+    wmeSDK.Events.once({ eventName: "wme-ready" }).then(onWmeReady);
+  }
 });
 
-let previousCenterLocation = null;
 let selectedStreetNames = [];
 let autocompleteFeatures = [];
 let streetNumbers = new Map();
+let rppNumbers = new Map(); // Existing RPP (isResidential === true) house numbers by normalized street name
 let streetNames = new Set();
 let hnLayerOffset = { x: 0, y: 0 }; // Offset in meters (x=east/west, y=north/south)
 let selectedNepaliAttribute = null; // Stores the selected Nepali attribute for display
+
+let layerEnabled = localStorage.getItem('qhni-layer-enabled') !== 'false';
+const getAddMode = () => {
+  const mode = localStorage.getItem('qhni-add-mode');
+  return (mode === 'rpp' || mode === 'auto') ? mode : 'hn';
+};
+const detectFeatureAddType = (number) => (String(number || '').trim().includes('/') ? 'rpp' : 'hn');
+const shouldAddAsRpp = (feature) => {
+  const mode = getAddMode();
+  return mode === 'rpp' || (mode === 'auto' && detectFeatureAddType(feature?.properties?.number) === 'rpp');
+};
+const isRppDuplicateCheckEnabled = () => localStorage.getItem('qhni-enable-rpp-dedup') !== 'false';
+const isHideAddedRppEnabled = () => localStorage.getItem('qhni-hide-added-rpp') === 'true';
+const getRppAutoLockRank = () => {
+  const val = localStorage.getItem('qhni-rpp-lock-rank');
+  if (val === null || val === '') return null;
+  const parsed = parseInt(val, 10);
+  return Number.isInteger(parsed) && parsed >= 0 && parsed <= 5 ? parsed : null;
+};
+
+function isFeatureHiddenByRppSetting(feature) {
+  return isHideAddedRppEnabled() && isRppDuplicateCheckEnabled() && hasNumberInMap(rppNumbers, feature);
+}
+
+async function applyClickThroughToAddedFeatures(features) {
+  if (!wmeSDK || !features || features.length === 0) return;
+  const addedFeatures = features.filter(f => isHouseNumberAlreadyAdded(f));
+  if (addedFeatures.length === 0) return;
+  await Promise.all(addedFeatures.map(async (f) => {
+    try {
+      const el = await wmeSDK.Map.getFeatureDomElement({ layerName: LAYER_NAME, featureId: f.id });
+      if (el) {
+        el.style.pointerEvents = 'none';
+        if (el.id) {
+          const labelEl = document.getElementById(`${el.id}_label`);
+          if (labelEl) {
+            labelEl.style.pointerEvents = 'none';
+          }
+        }
+      }
+    } catch (e) {}
+  }));
+}
+
+async function createRppForFeature(segment, feature, selectVenue = true) {
+  const venueId = String(await wmeSDK.DataModel.Venues.addVenue({
+    category: 'RESIDENTIAL',
+    geometry: feature.geometry
+  }));
+  const createdVenue = await wmeSDK.DataModel.Venues.getById({ venueId });
+  if (createdVenue && !createdVenue.isResidential) {
+    await wmeSDK.DataModel.Venues.updateVenueIsResidential({
+      venueId,
+      isResidential: true
+    });
+  }
+  await wmeSDK.DataModel.Venues.updateAddress({
+    venueId,
+    addressData: {
+      streetId: segment.primaryStreetId,
+      houseNumber: String(feature.properties.number)
+    }
+  });
+  // Snap entry/navigation point to the nearest point across ALL segments (including non-drivable)
+  try {
+    const navPoint = await findNearestNavPoint(feature.geometry, segment);
+    if (navPoint) {
+      await wmeSDK.DataModel.Venues.replaceNavigationPoints({
+        venueId,
+        navigationPoints: [{
+          point: navPoint,
+          isEntry: true,
+          isExit: true,
+          isPrimary: true,
+          name: ''
+        }]
+      });
+    }
+  } catch (navErr) {
+    log('Could not snap RPP navigation point: ' + navErr);
+  }
+  const autoLockRank = getRppAutoLockRank();
+  if (autoLockRank !== null) {
+    const userInfo = await wmeSDK.State.getUserInfo();
+    const maxRank = typeof userInfo?.rank === 'number' ? userInfo.rank : autoLockRank;
+    const targetRank = Math.min(autoLockRank, maxRank);
+    await wmeSDK.DataModel.Venues.updateVenue({
+      venueId,
+      lockRank: targetRank
+    });
+  }
+  if (selectVenue) {
+    await wmeSDK.Editing.setSelection({
+      selection: {
+        ids: [ venueId ],
+        objectType: "venue"
+      }
+    });
+  }
+  // Record in rppNumbers immediately for instant visual feedback
+  const streetObj = segment.primaryStreetId
+    ? await wmeSDK.DataModel.Streets.getById({ streetId: segment.primaryStreetId })
+    : null;
+  const streetKey = streetObj?.name
+    ? normalizeNepalStreetName(streetObj.name).toLowerCase()
+    : (feature.properties.street ? normalizeNepalStreetName(feature.properties.street).toLowerCase() : '');
+  if (!rppNumbers.has(streetKey)) {
+    rppNumbers.set(streetKey, new Set());
+  }
+  rppNumbers.get(streetKey).add(simplifyNumber(feature.properties.number));
+  return venueId;
+}
+
+async function findNearestNavPoint(pointGeometry, fallbackSegment) {
+  try {
+    const allSegments = await wmeSDK.DataModel.Segments.getAll();
+    let bestPoint = null;
+    let bestDist = Infinity;
+    for (const seg of allSegments) {
+      if (!seg?.geometry) continue;
+      try {
+        const snapped = turf.nearestPointOnLine(seg.geometry, pointGeometry);
+        const dist = snapped?.properties?.dist;
+        if (snapped?.geometry && typeof dist === 'number' && dist < bestDist) {
+          bestDist = dist;
+          bestPoint = snapped.geometry;
+        }
+      } catch (e) {}
+    }
+    if (bestPoint) {
+      return bestPoint;
+    }
+  } catch (e) {
+    log('Error finding nearest navpoint across segments: ' + e);
+  }
+  if (fallbackSegment?.geometry) {
+    try {
+      return turf.nearestPointOnLine(fallbackSegment.geometry, pointGeometry)?.geometry || null;
+    } catch (e) {}
+  }
+  return null;
+}
+
+async function ensureLayerBelowVenues() {
+  if (!wmeSDK) return;
+  for (const targetLayer of ['venues', 'places']) {
+    try {
+      const targetZIndex = await wmeSDK.Map.getLayerZIndex({ layerName: targetLayer });
+      if (typeof targetZIndex === 'number') {
+        await wmeSDK.Map.setLayerZIndex({ layerName: LAYER_NAME, zIndex: targetZIndex - 1 });
+        return;
+      }
+    } catch (e) {}
+  }
+}
+
+function updateAddModeUI() {
+  const mode = getAddMode();
+  const buttons = [
+    ['qhni-mode-hn', 'hn'],
+    ['qhni-mode-rpp', 'rpp'],
+    ['qhni-mode-auto', 'auto']
+  ];
+  buttons.forEach(([id, value]) => {
+    const btn = document.getElementById(id);
+    if (btn) {
+      btn.classList.toggle('wme-tab-active', mode === value);
+      btn.setAttribute('aria-pressed', String(mode === value));
+    }
+  });
+}
+
+function setAddMode(mode, notify = false) {
+  const next = (mode === 'rpp' || mode === 'auto') ? mode : 'hn';
+  localStorage.setItem('qhni-add-mode', next);
+  updateAddModeUI();
+  if (notify && typeof WazeToastr !== 'undefined' && WazeToastr.Alerts) {
+    const labels = {
+      hn: '🔢 HN Mode (House Number)',
+      rpp: '🏡 RPP Mode (Residential Point Place)',
+      auto: '✨ Auto Mode (HN / RPP by number format)'
+    };
+    WazeToastr.Alerts.info(scriptName, `Switched to <b>${labels[next]}</b>`, false, false, 2000);
+  }
+}
+
+function toggleAddMode(notify = true) {
+  const order = ['hn', 'rpp', 'auto'];
+  const currentIdx = order.indexOf(getAddMode());
+  const nextMode = order[(currentIdx + 1) % order.length];
+  setAddMode(nextMode, notify);
+}
+
+async function updatePlacesLayerNotice() {
+  const notice = document.getElementById('qhni-rpp-places-notice');
+  if (!notice || !wmeSDK) return;
+  if (!isRppDuplicateCheckEnabled()) {
+    notice.style.display = 'none';
+    return;
+  }
+  try {
+    const placesVisible = await wmeSDK.LayerSwitcher.getWMELayerVisibility({ layerName: 'places' });
+    const residentialCheckbox = document.getElementById('layer-switcher-item_residential_places');
+    const residentialChecked = residentialCheckbox ? Boolean(residentialCheckbox.checked) : true;
+    notice.style.display = (placesVisible && residentialChecked) ? 'none' : 'block';
+  } catch (e) {
+    notice.style.display = 'none';
+  }
+}
+
+// Rebuilds rppNumbers strictly from Residential Point Places (isResidential === true)
+async function rebuildRppNumbers() {
+  rppNumbers.clear();
+  if (!isRppDuplicateCheckEnabled() || !wmeSDK) {
+    return;
+  }
+  try {
+    const allVenues = await wmeSDK.DataModel.Venues.getAll();
+    const rpps = allVenues.filter(venue => venue?.isResidential === true);
+    if (rpps.length === 0) {
+      return;
+    }
+    const addresses = await Promise.all(
+      rpps.map(venue => wmeSDK.DataModel.Venues.getAddress({ venueId: venue.id }).catch(() => null))
+    );
+    addresses.forEach(addr => {
+      if (!addr?.houseNumber) return;
+      const streetKey = addr.street?.name
+        ? normalizeNepalStreetName(addr.street.name).toLowerCase()
+        : '';
+      if (!rppNumbers.has(streetKey)) {
+        rppNumbers.set(streetKey, new Set());
+      }
+      rppNumbers.get(streetKey).add(simplifyNumber(addr.houseNumber));
+    });
+    if (debug) {
+      log(`rebuildRppNumbers: indexed ${rpps.length} RPPs across ${rppNumbers.size} streets`);
+    }
+  } catch (error) {
+    log('rebuildRppNumbers error: ' + error);
+  }
+}
 
 /*********************************************************************
  * initDatabase
@@ -608,7 +868,7 @@ async function fetchMetricHouseData() {
   ]]);
   
   // Get current map center and check if it's within Lalitpur boundary
-  const mapCenter = wmeSDK.Map.getMapCenter();
+  const mapCenter = await wmeSDK.Map.getMapCenter();
   log(`[URL] Current map center: lon=${mapCenter.lon}, lat=${mapCenter.lat}`);
   
   // Create a point from the current map center
@@ -696,6 +956,536 @@ async function fetchMetricHouseData() {
   }
 }
 
+function injectQhniStyles() {
+  if (document.getElementById('wme-qhni-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'wme-qhni-styles';
+  style.textContent = `
+    .wme-script-panel.wme-qhni-panel,
+    .wme-qhni-dialog,
+    .wme-qhni-modal {
+      box-sizing: border-box;
+      font-family: inherit;
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--content_default, #333333);
+    }
+    .wme-script-panel.wme-qhni-panel *,
+    .wme-script-panel.wme-qhni-panel *::before,
+    .wme-script-panel.wme-qhni-panel *::after,
+    .wme-qhni-dialog *,
+    .wme-qhni-modal * {
+      box-sizing: border-box;
+    }
+    .wme-qhni-panel {
+      padding: 4px;
+    }
+
+    /* House crimson script heading */
+    .wme-qhni-panel .wme-header,
+    .wme-qhni-dialog .wme-header,
+    .wme-qhni-modal .wme-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 7px 9px;
+      margin-bottom: 8px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #DC143C 0%, #7d0b22 100%);
+      color: #fff;
+    }
+    .wme-qhni-panel .wme-header-title,
+    .wme-qhni-dialog .wme-header-title,
+    .wme-qhni-modal .wme-header-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: .3px;
+      color: #fff;
+      text-decoration: none;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .wme-qhni-panel .wme-header-title:hover { text-decoration: underline; }
+    .wme-qhni-panel .wme-header-version {
+      flex: none;
+      font-size: 9px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, .9);
+    }
+    .wme-qhni-dialog .wme-header-btn,
+    .wme-qhni-modal .wme-header-btn {
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: none;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, .15);
+      color: #fff;
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .wme-qhni-dialog .wme-header-btn:hover,
+    .wme-qhni-modal .wme-header-btn:hover {
+      background: rgba(255, 255, 255, .28);
+    }
+
+    /* Cards & cyan accent bar */
+    .wme-qhni-panel .wme-card {
+      padding: 6px 8px;
+      margin-bottom: 8px;
+      border: 1px solid var(--hairline, #dadce0);
+      border-radius: 6px;
+      background: var(--background_default, #ffffff);
+    }
+    .wme-qhni-panel .wme-card-header {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 6px;
+      margin-bottom: 6px;
+      border-radius: 4px;
+      background: var(--surface_default, #f8f9fa);
+      border-left: 3px solid #29B6F6;
+      user-select: none;
+    }
+    .wme-qhni-panel .wme-card-collapsible > .wme-card-header {
+      cursor: pointer;
+    }
+    .wme-qhni-panel .wme-card-collapsible > .wme-card-header:hover .wme-card-title {
+      text-decoration: underline;
+    }
+    .wme-qhni-panel .wme-card-header:focus-visible {
+      outline: 2px solid var(--primary, #0073e6);
+      outline-offset: 2px;
+    }
+    .wme-qhni-panel .wme-card-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .5px;
+      text-transform: uppercase;
+      color: var(--content_p1, #202124);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .wme-qhni-panel .wme-caret {
+      flex: none;
+      width: 10px;
+      text-align: center;
+      font-size: 10px;
+      line-height: 1;
+      color: #29B6F6;
+    }
+    .wme-qhni-panel .wme-card-collapsed > .wme-card-header { margin-bottom: 0; }
+    .wme-qhni-panel .wme-card-collapsed > .wme-card-body { display: none; }
+
+    /* Hints & grouped info boxes */
+    .wme-qhni-panel .wme-qhni-hint {
+      font-size: 10px;
+      color: var(--content_p2, #5f6368);
+      margin: 0 0 8px;
+      line-height: 1.4;
+    }
+    .wme-qhni-panel .wme-qhni-formats {
+      font-size: 10px;
+      color: var(--content_p2, #5f6368);
+      padding: 5px 7px;
+      margin-bottom: 8px;
+      border-radius: 4px;
+      background: var(--surface_default, #f8f9fa);
+      border: 1px solid var(--hairline, #dadce0);
+    }
+
+    /* Buttons */
+    .wme-qhni-panel button.wme-btn,
+    .wme-qhni-dialog button.wme-btn,
+    .wme-qhni-modal button.wme-btn {
+      display: block;
+      width: 100%;
+      padding: 7px 10px;
+      margin: 0 0 6px;
+      border: none;
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.2;
+      text-align: center;
+      color: var(--on_primary, #ffffff);
+      cursor: pointer;
+      transition: background-color .15s, opacity .15s;
+    }
+    .wme-qhni-panel button.wme-btn:last-child,
+    .wme-qhni-dialog button.wme-btn:last-child,
+    .wme-qhni-modal button.wme-btn:last-child { margin-bottom: 0; }
+    .wme-qhni-panel button.wme-btn-primary,
+    .wme-qhni-modal button.wme-btn-primary {
+      background: var(--primary, #0073e6);
+    }
+    .wme-qhni-panel button.wme-btn-primary:hover:not(:disabled),
+    .wme-qhni-modal button.wme-btn-primary:hover:not(:disabled) {
+      background: var(--primary_variant, #0052a3);
+    }
+    .wme-qhni-panel button.wme-btn-success,
+    .wme-qhni-modal button.wme-btn-success {
+      background: #689F38;
+      color: #fff;
+    }
+    .wme-qhni-panel button.wme-btn-success:hover:not(:disabled),
+    .wme-qhni-modal button.wme-btn-success:hover:not(:disabled) {
+      background: #558B2F;
+    }
+    .wme-qhni-panel button.wme-btn-danger,
+    .wme-qhni-dialog button.wme-btn-danger,
+    .wme-qhni-modal button.wme-btn-danger {
+      background: #E57373;
+      color: #fff;
+    }
+    .wme-qhni-panel button.wme-btn-danger:hover:not(:disabled),
+    .wme-qhni-dialog button.wme-btn-danger:hover:not(:disabled),
+    .wme-qhni-modal button.wme-btn-danger:hover:not(:disabled) {
+      background: #D32F2F;
+    }
+    .wme-qhni-panel button.wme-btn-secondary {
+      background: var(--surface_variant, #f0f1f3);
+      color: var(--content_p1, #202124);
+      border: 1px solid var(--hairline, #dadce0);
+    }
+    .wme-qhni-panel button.wme-btn-secondary:hover:not(:disabled) {
+      background: var(--surface_default, #f8f9fa);
+    }
+
+    /* Mode segmented toggle (wme-ui tab pill style) */
+    .wme-qhni-panel .wme-tabs {
+      display: flex;
+      gap: 4px;
+      margin: 0 0 6px;
+      padding: 3px;
+      border: 1px solid var(--hairline, #dadce0);
+      border-radius: 8px;
+      background: var(--surface_default, #f8f9fa);
+    }
+    .wme-qhni-panel .wme-tabs > button.wme-tab {
+      flex: 1 1 0;
+      min-width: 0;
+      box-sizing: border-box;
+      padding: 6px 4px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--content_p1, #202124);
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 700;
+      line-height: 1.2;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      appearance: none;
+      -webkit-appearance: none;
+      transition: background-color .15s, color .15s;
+    }
+    .wme-qhni-panel .wme-tabs > button.wme-tab:hover {
+      background: var(--surface_variant, #f0f1f3);
+    }
+    .wme-qhni-panel .wme-tabs > button.wme-tab.wme-tab-active {
+      background: var(--primary, #0073e6);
+      color: var(--on_primary, #ffffff);
+    }
+
+    /* Inline select row in sidebar */
+    .wme-qhni-panel .wme-qhni-select-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 6px 0 4px;
+      padding: 2px 4px;
+    }
+    .wme-qhni-panel .wme-qhni-select-label {
+      font-size: 11px;
+      color: var(--content_p1, #202124);
+      margin: 0;
+    }
+    .wme-qhni-panel select.wme-qhni-select {
+      width: auto;
+      min-width: 96px;
+      padding: 3px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--hairline, #dadce0);
+      background: var(--surface_default, #f8f9fa);
+      color: var(--content_p1, #202124);
+      font-family: inherit;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    /* Native checkbox row (compound selector beats WME global input styles) */
+    .wme-qhni-panel .wme-layer-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 22px;
+      margin: 0 0 4px;
+      padding: 3px 4px;
+      border-radius: 4px;
+    }
+    .wme-qhni-panel .wme-layer-row:hover {
+      background: var(--surface_default, #f8f9fa);
+    }
+    .wme-qhni-panel .wme-layer-row > input.wme-checkbox {
+      flex: 0 0 auto;
+      box-sizing: border-box;
+      width: 14px !important;
+      height: 14px !important;
+      min-width: 14px;
+      margin: 0 !important;
+      padding: 0 !important;
+      cursor: pointer;
+      accent-color: var(--primary, #0073e6);
+    }
+    .wme-qhni-panel .wme-layer-label {
+      flex: 1 1 auto;
+      min-width: 0;
+      margin: 0;
+      font-size: 11px;
+      line-height: 1.3;
+      color: var(--content_p1, #202124);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    /* Status box */
+    .wme-qhni-panel .wme-qhni-status {
+      font-size: 11px;
+      padding: 7px 9px;
+      margin-bottom: 8px;
+      border-radius: 4px;
+      background: var(--surface_default, #f8f9fa);
+      border: 1px solid var(--hairline, #dadce0);
+      border-left: 3px solid #29B6F6;
+      color: var(--content_p2, #5f6368);
+      word-break: break-word;
+    }
+    .wme-qhni-panel .wme-qhni-status.is-ok {
+      border-left-color: #689F38;
+      color: var(--content_p1, #202124);
+    }
+    .wme-qhni-panel .wme-qhni-status.is-warn {
+      border-left-color: #b26a00;
+      color: #b26a00;
+    }
+    .wme-qhni-panel .wme-qhni-status.is-err {
+      border-left-color: #D32F2F;
+      color: #D32F2F;
+    }
+
+    /* Notes list */
+    .wme-qhni-panel .wme-qhni-notes {
+      font-size: 10.5px;
+      color: var(--content_default, #333333);
+      line-height: 1.5;
+    }
+    .wme-qhni-panel .wme-qhni-rules {
+      padding: 5px 7px;
+      margin: 4px 0 8px;
+      border-radius: 4px;
+      background: var(--surface_default, #f8f9fa);
+      border-left: 3px solid #29B6F6;
+      color: var(--content_p1, #202124);
+    }
+
+    /* Offset dialog */
+    .wme-qhni-dialog {
+      position: fixed;
+      top: 15%;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 9999;
+      min-width: 240px;
+      border-radius: 8px;
+      background: var(--background_default, #ffffff);
+      border: 1px solid var(--hairline, #dadce0);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, .35);
+      overflow: hidden;
+    }
+    .wme-qhni-dialog .wme-header {
+      margin-bottom: 0;
+      border-radius: 0;
+      cursor: move;
+    }
+    .wme-qhni-dialog-body {
+      padding: 12px;
+      background: var(--background_default, #ffffff);
+    }
+    .wme-qhni-radio-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      margin-bottom: 10px;
+    }
+    .wme-qhni-radio-opt {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--content_p1, #202124);
+      cursor: pointer;
+    }
+    .wme-qhni-radio-opt > input[type="radio"] {
+      width: 14px !important;
+      height: 14px !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      cursor: pointer;
+      accent-color: var(--primary, #0073e6);
+    }
+    .wme-qhni-dpad {
+      width: 100%;
+      max-width: 120px;
+      margin: 8px auto 10px;
+      border-collapse: collapse;
+    }
+    .wme-qhni-dpad td {
+      text-align: center;
+      height: 34px;
+      padding: 2px;
+    }
+    .wme-qhni-dpad button.wme-qhni-dir-btn {
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border-radius: 6px;
+      border: 1px solid var(--hairline, #dadce0);
+      background: var(--surface_default, #f8f9fa);
+      color: var(--content_p1, #202124);
+      font-size: 16px;
+      cursor: pointer;
+      transition: background-color .15s, border-color .15s;
+    }
+    .wme-qhni-dpad button.wme-qhni-dir-btn:hover {
+      background: var(--surface_variant, #f0f1f3);
+      border-color: var(--primary, #0073e6);
+    }
+    .wme-qhni-offset-readout {
+      font-size: 11px;
+      font-weight: 600;
+      text-align: center;
+      padding: 7px 8px;
+      margin: 8px 0 10px;
+      border-radius: 4px;
+      background: var(--surface_default, #f8f9fa);
+      border: 1px solid var(--hairline, #dadce0);
+      border-left: 3px solid #29B6F6;
+      color: var(--content_p1, #202124);
+    }
+
+    /* Attribute import modal */
+    .wme-qhni-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, .55);
+      z-index: 9999;
+    }
+    .wme-qhni-modal {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 10000;
+      width: min(560px, 92vw);
+      max-height: 82vh;
+      display: flex;
+      flex-direction: column;
+      border-radius: 8px;
+      background: var(--background_default, #ffffff);
+      border: 1px solid var(--hairline, #dadce0);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, .4);
+      overflow: hidden;
+    }
+    .wme-qhni-modal .wme-header {
+      margin-bottom: 0;
+      border-radius: 0;
+    }
+    .wme-qhni-modal-body {
+      padding: 14px;
+      overflow-y: auto;
+    }
+    .wme-qhni-sample-box {
+      margin: 10px 0 12px;
+      padding: 8px;
+      max-height: 220px;
+      overflow-y: auto;
+      border-radius: 6px;
+      border: 1px solid var(--hairline, #dadce0);
+      background: var(--surface_default, #f8f9fa);
+    }
+    .wme-qhni-sample-item {
+      margin-bottom: 8px;
+      padding: 6px 8px;
+      border-radius: 4px;
+      background: var(--background_default, #ffffff);
+      border: 1px solid var(--hairline, #dadce0);
+      border-left: 3px solid #29B6F6;
+      font-size: 11px;
+    }
+    .wme-qhni-sample-item:last-child { margin-bottom: 0; }
+    .wme-qhni-sample-title {
+      font-weight: 700;
+      margin-bottom: 4px;
+      color: var(--primary, #0073e6);
+    }
+    .wme-qhni-sample-prop {
+      margin-left: 8px;
+      padding: 1px 0;
+      font-family: monospace;
+      color: var(--content_default, #333333);
+    }
+    .wme-qhni-sample-key {
+      font-weight: 700;
+      color: var(--content_p1, #202124);
+    }
+    .wme-qhni-field-label {
+      display: block;
+      margin-top: 10px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--content_p1, #202124);
+    }
+    .wme-qhni-modal select.wme-qhni-select {
+      width: 100%;
+      padding: 6px 8px;
+      margin-top: 4px;
+      border-radius: 4px;
+      border: 1px solid var(--hairline, #dadce0);
+      background: var(--surface_default, #f8f9fa);
+      color: var(--content_p1, #202124);
+      font-family: inherit;
+      font-size: 11px;
+    }
+    .wme-qhni-modal-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 16px;
+    }
+    .wme-qhni-modal-actions button.wme-btn {
+      flex: 1;
+      margin-bottom: 0;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
 /*********************************************************************
  * toggleParsingMessage
  * 
@@ -711,7 +1501,7 @@ function toggleParsingMessage(show) {
     if (!existingMessage) {
       const parsingMessage = document.createElement('div');
       parsingMessage.id = 'QHNIParsingMessage';
-      parsingMessage.style = `position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 16px 32px; background: rgba(0, 0, 0, 0.7); border-radius: 12px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2); font-family: 'Arial', sans-serif; font-size: 1.1rem; text-align: center; z-index: 2000; color: #ffffff; border: 2px solid #33ff57;`;
+      parsingMessage.style.cssText = 'position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 14px 28px; background: var(--always_dark_surface_default, #202124); border-radius: 10px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35); font-family: inherit; font-size: 13px; text-align: center; z-index: 2000; color: #ffffff; border: 2px solid #29B6F6;';
       parsingMessage.innerHTML = '<i class="fa fa-pulse fa-spinner"></i> Loading Metric House data from LMC, please wait...';
       document.body.appendChild(parsingMessage);
     }
@@ -721,8 +1511,6 @@ function toggleParsingMessage(show) {
     }
   }
 }
-
-proj4.defs("EPSG:3794","+proj=tmerc +lat_0=0 +lon_0=15 +k=0.9999 +x_0=500000 +y_0=-5000000 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs +type=crs");
 
 // File format support variables
 let projectionMap = {};
@@ -873,172 +1661,102 @@ function applyHNLayerOffset(features) {
  * and a reset button. Similar to WME GIS Layers LayerSettingsDialog.
  *************************************************************************/
 function showHNLayerOffsetDialog() {
+  injectQhniStyles();
   let dialog = document.getElementById('hn-offset-dialog');
   
   if (!dialog) {
     dialog = document.createElement('div');
     dialog.id = 'hn-offset-dialog';
-    dialog.style.cssText = 
-      'position: fixed; top: 15%; left: 50%; transform: translateX(-50%); ' +
-      'z-index: 9999; background: #73a9bd; padding: 0; ' +
-      'border-radius: 14px; box-shadow: 5px 6px 14px rgba(0,0,0,0.58); ' +
-      'border: 1px solid #50667b; font-family: Arial, sans-serif; ' +
-      'min-width: 250px;';
+    dialog.className = 'wme-qhni-dialog';
     
-    // Header
+    // Header (house crimson)
     const header = document.createElement('div');
-    header.style.cssText = 
-      'background: #4d6a88; color: #fff; padding: 8px 12px; ' +
-      'border-radius: 14px 14px 0 0; font-weight: bold; font-size: 14px; ' +
-      'display: flex; justify-content: space-between; align-items: center;';
-    header.innerHTML = '<span>House Number Layer Offset</span>';
+    header.className = 'wme-header';
+    const headerTitle = document.createElement('span');
+    headerTitle.className = 'wme-header-title';
+    headerTitle.textContent = 'House Number Layer Offset';
+    header.appendChild(headerTitle);
     
     const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'wme-header-btn';
     closeBtn.textContent = '✕';
-    closeBtn.style.cssText = 
-      'background: none; border: none; color: #eaf6ff; font-size: 20px; ' +
-      'cursor: pointer; padding: 0; margin: 0;';
+    closeBtn.title = 'Close';
     closeBtn.onclick = () => { dialog.style.display = 'none'; };
     header.appendChild(closeBtn);
     dialog.appendChild(header);
     
     // Body
     const body = document.createElement('div');
-    body.style.cssText = 'padding: 12px; background: #d6e6f3;';
+    body.className = 'wme-qhni-dialog-body';
     
     // Shift amount radio buttons
     const radioDiv = document.createElement('div');
-    radioDiv.style.cssText = 'margin-bottom: 10px; display: flex; gap: 12px;';
+    radioDiv.className = 'wme-qhni-radio-row';
     
-    const radio1m = document.createElement('input');
-    radio1m.type = 'radio';
-    radio1m.id = 'hn-shift-amt-1';
-    radio1m.name = 'hn-shift-amt';
-    radio1m.value = '1';
-    radio1m.checked = true;
-    radio1m.style.cssText = 'cursor: pointer; accent-color: #4d6a88;';
-    radioDiv.appendChild(radio1m);
-    
-    const label1m = document.createElement('label');
-    label1m.htmlFor = 'hn-shift-amt-1';
-    label1m.textContent = '1m';
-    label1m.style.cssText = 'cursor: pointer; font-weight: 600; font-size: 12px; color: #4d6a88;';
-    radioDiv.appendChild(label1m);
-    
-    const radio10m = document.createElement('input');
-    radio10m.type = 'radio';
-    radio10m.id = 'hn-shift-amt-10';
-    radio10m.name = 'hn-shift-amt';
-    radio10m.value = '10';
-    radio10m.style.cssText = 'cursor: pointer; accent-color: #4d6a88;';
-    radioDiv.appendChild(radio10m);
-    
-    const label10m = document.createElement('label');
-    label10m.htmlFor = 'hn-shift-amt-10';
-    label10m.textContent = '10m';
-    label10m.style.cssText = 'cursor: pointer; font-weight: 600; font-size: 12px; color: #4d6a88;';
-    radioDiv.appendChild(label10m);
+    [['1', '1m', true], ['10', '10m', false]].forEach(([val, text, checked]) => {
+      const optLabel = document.createElement('label');
+      optLabel.className = 'wme-qhni-radio-opt';
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.id = `hn-shift-amt-${val}`;
+      radio.name = 'hn-shift-amt';
+      radio.value = val;
+      radio.checked = checked;
+      optLabel.appendChild(radio);
+      optLabel.appendChild(document.createTextNode(text));
+      radioDiv.appendChild(optLabel);
+    });
     
     body.appendChild(radioDiv);
-    
-    // Button styling
-    const btnStyle = 'border: 1px solid #8ea0b7; color: #4d6a88; ' +
-                     'border-radius: 8px; cursor: pointer; font-weight: bold; ' +
-                     'font-size: 16px; width: 30px; height: 30px; padding: 0; ' +
-                     'box-shadow: 0 1.5px 4px #b6d0eb66; margin: 2px;';
+
+    const shiftLayer = (dx, dy, dirLabel) => {
+      const amt = parseFloat(document.querySelector('input[name="hn-shift-amt"]:checked').value);
+      hnLayerOffset.x += dx * amt;
+      hnLayerOffset.y += dy * amt;
+      updateOffsetDisplay();
+      refreshHNLayer();
+      WazeToastr.Alerts.info(`${scriptName}`, `The layer is shifted by <b>${amt} Metres</b> to the ${dirLabel}`, false, false, 2000);
+    };
+
+    const makeDirBtn = (iconClass, title, dx, dy, dirLabel) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wme-qhni-dir-btn';
+      btn.innerHTML = `<i class="fa ${iconClass}"></i>`;
+      btn.title = title;
+      btn.onclick = () => shiftLayer(dx, dy, dirLabel);
+      return btn;
+    };
     
     // Directional buttons
     const table = document.createElement('table');
-    table.style.cssText = 'width: 100%; max-width: 120px; margin: 12px auto;';
+    table.className = 'wme-qhni-dpad';
     
-    // Up button
     const row1 = document.createElement('tr');
-    const cell1_1 = document.createElement('td');
-    cell1_1.style.cssText = 'text-align: center; height: 34px;';
-    const cell1_2 = document.createElement('td');
-    cell1_2.style.cssText = 'text-align: center; height: 34px;';
-    const upBtn = document.createElement('button');
-    upBtn.innerHTML = '<i class="fa fa-angle-up"></i>';
-    upBtn.style.cssText = btnStyle;
-    upBtn.title = 'Shift North';
-    upBtn.onclick = () => {
-      const amt = parseFloat(document.querySelector('input[name="hn-shift-amt"]:checked').value);
-      hnLayerOffset.y += amt;
-      updateOffsetDisplay();
-      refreshHNLayer();
-    WazeToastr.Alerts.info(`${scriptName}`, `The layer is shifted by <b>${amt} Metres</b> to the North`, false, false, 2000);
-    };
-    cell1_2.appendChild(upBtn);
-    const cell1_3 = document.createElement('td');
-    cell1_3.style.cssText = 'text-align: center; height: 34px;';
-    row1.appendChild(cell1_1);
-    row1.appendChild(cell1_2);
-    row1.appendChild(cell1_3);
+    row1.appendChild(document.createElement('td'));
+    const upCell = document.createElement('td');
+    upCell.appendChild(makeDirBtn('fa-angle-up', 'Shift North', 0, 1, 'North'));
+    row1.appendChild(upCell);
+    row1.appendChild(document.createElement('td'));
     table.appendChild(row1);
     
-    // Left, Center, Right buttons
     const row2 = document.createElement('tr');
-    const cell2_1 = document.createElement('td');
-    cell2_1.style.cssText = 'text-align: center;';
-    const leftBtn = document.createElement('button');
-    leftBtn.innerHTML = '<i class="fa fa-angle-left"></i>';
-    leftBtn.style.cssText = btnStyle;
-    leftBtn.title = 'Shift West';
-    leftBtn.onclick = () => {
-      const amt = parseFloat(document.querySelector('input[name="hn-shift-amt"]:checked').value);
-      hnLayerOffset.x -= amt;
-      updateOffsetDisplay();
-      refreshHNLayer();
-      WazeToastr.Alerts.info(`${scriptName}`, `The layer is shifted by <b>${amt} Metres</b> to the West`, false, false, 2000);
-    };
-    cell2_1.appendChild(leftBtn);
-    
-    const cell2_2 = document.createElement('td');
-    cell2_2.style.cssText = 'text-align: center;';
-    
-    const cell2_3 = document.createElement('td');
-    cell2_3.style.cssText = 'text-align: center;';
-    const rightBtn = document.createElement('button');
-    rightBtn.innerHTML = '<i class="fa fa-angle-right"></i>';
-    rightBtn.style.cssText = btnStyle;
-    rightBtn.title = 'Shift East';
-    rightBtn.onclick = () => {
-      const amt = parseFloat(document.querySelector('input[name="hn-shift-amt"]:checked').value);
-      hnLayerOffset.x += amt;
-      updateOffsetDisplay();
-      refreshHNLayer();
-      WazeToastr.Alerts.info(`${scriptName}`, `The layer is shifted by <b>${amt} Metres</b> to the East`, false, false, 2000);
-    };
-    cell2_3.appendChild(rightBtn);
-    
-    row2.appendChild(cell2_1);
-    row2.appendChild(cell2_2);
-    row2.appendChild(cell2_3);
+    const leftCell = document.createElement('td');
+    leftCell.appendChild(makeDirBtn('fa-angle-left', 'Shift West', -1, 0, 'West'));
+    row2.appendChild(leftCell);
+    row2.appendChild(document.createElement('td'));
+    const rightCell = document.createElement('td');
+    rightCell.appendChild(makeDirBtn('fa-angle-right', 'Shift East', 1, 0, 'East'));
+    row2.appendChild(rightCell);
     table.appendChild(row2);
     
-    // Down button
     const row3 = document.createElement('tr');
-    const cell3_1 = document.createElement('td');
-    cell3_1.style.cssText = 'text-align: center; height: 34px;';
-    const cell3_2 = document.createElement('td');
-    cell3_2.style.cssText = 'text-align: center; height: 34px;';
-    const downBtn = document.createElement('button');
-    downBtn.innerHTML = '<i class="fa fa-angle-down"></i>';
-    downBtn.style.cssText = btnStyle;
-    downBtn.title = 'Shift South';
-    downBtn.onclick = () => {
-      const amt = parseFloat(document.querySelector('input[name="hn-shift-amt"]:checked').value);
-      hnLayerOffset.y -= amt;
-      updateOffsetDisplay();
-      refreshHNLayer();
-      WazeToastr.Alerts.info(`${scriptName}`, `The layer is shifted by <b>${amt} Metres</b> to the South`, false, false, 2000);
-    };
-    cell3_2.appendChild(downBtn);
-    const cell3_3 = document.createElement('td');
-    cell3_3.style.cssText = 'text-align: center; height: 34px;';
-    row3.appendChild(cell3_1);
-    row3.appendChild(cell3_2);
-    row3.appendChild(cell3_3);
+    row3.appendChild(document.createElement('td'));
+    const downCell = document.createElement('td');
+    downCell.appendChild(makeDirBtn('fa-angle-down', 'Shift South', 0, -1, 'South'));
+    row3.appendChild(downCell);
+    row3.appendChild(document.createElement('td'));
     table.appendChild(row3);
     
     body.appendChild(table);
@@ -1046,22 +1764,15 @@ function showHNLayerOffsetDialog() {
     // Offset display
     const offsetDisplay = document.createElement('div');
     offsetDisplay.id = 'hn-offset-display';
-    offsetDisplay.style.cssText = 
-      'font-size: 12px; color: #4d6a88; background: #ffffff; border-radius: 6px; ' +
-      'margin: 10px 0; padding: 8px; text-align: center; font-weight: bold; ' +
-      'border: 1px solid #b0c4de;';
+    offsetDisplay.className = 'wme-qhni-offset-readout';
     offsetDisplay.textContent = `Current offset: X = 0 m, Y = 0 m`;
     body.appendChild(offsetDisplay);
     
     // Reset button
     const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'wme-btn wme-btn-danger';
     resetBtn.textContent = 'Reset Offset';
-    resetBtn.style.cssText = 
-      'width: 100%; padding: 8px; background: #f44336; color: white; ' +
-      'border: none; border-radius: 5px; cursor: pointer; font-weight: bold; ' +
-      'font-size: 12px; margin-top: 8px;';
-    resetBtn.onmouseover = () => resetBtn.style.background = '#da190b';
-    resetBtn.onmouseout = () => resetBtn.style.background = '#f44336';
     resetBtn.onclick = () => {
       hnLayerOffset = { x: 0, y: 0 };
       updateOffsetDisplay();
@@ -1165,6 +1876,7 @@ function transformGeoJSON(geoJSON, sourceCRS, targetCRS) {
 
 // Present feature attributes for user selection
 function presentFeaturesAttributesSDK(features, nbFeatures, attributeTypes) {
+  injectQhniStyles();
   return new Promise((resolve, reject) => {
     const allAttributes = new Set();
     const sampleSize = Math.min(5, features.length);
@@ -1181,44 +1893,63 @@ function presentFeaturesAttributesSDK(features, nbFeatures, attributeTypes) {
       return;
     }
 
-    const modal = document.createElement('div');
-    modal.style.cssText = 'position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); background: inherit; padding: 20px; border-radius: 8px; box-shadow: 0 4px 20px rgba(0,0,0,0.3); z-index: 10000; max-width: 600px; max-height: 80vh; overflow-y: auto;';
-
     const overlay = document.createElement('div');
-    overlay.style.cssText = 'position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 9999;';
+    overlay.className = 'wme-qhni-overlay';
 
-    const title = document.createElement('h3');
+    const modal = document.createElement('div');
+    modal.className = 'wme-qhni-modal';
+
+    const header = document.createElement('div');
+    header.className = 'wme-header';
+    const title = document.createElement('span');
+    title.className = 'wme-header-title';
     title.textContent = 'Select Attributes for Import';
-    title.style.marginTop = '0';
-    modal.appendChild(title);
+    header.appendChild(title);
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'wme-header-btn';
+    closeBtn.textContent = '✕';
+    closeBtn.title = 'Cancel';
+    header.appendChild(closeBtn);
+    modal.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'wme-qhni-modal-body';
 
     const info = document.createElement('p');
+    info.style.margin = '0 0 8px';
     info.textContent = `Found ${nbFeatures} features. Review sample data below and select which attributes to map:`;
-    modal.appendChild(info);
+    body.appendChild(info);
 
     // Sample features display section
     const sampleSection = document.createElement('div');
-    sampleSection.style.cssText = 'margin: 15px 0; padding: 10px; border: 1px solid #ccc; border-radius: 4px; max-height: 250px; overflow-y: auto; background: rgba(0,0,0,0.05);';
+    sampleSection.className = 'wme-qhni-sample-box';
     
-    const sampleTitle = document.createElement('h4');
+    const sampleTitle = document.createElement('div');
     sampleTitle.textContent = `Sample Features (showing ${sampleSize} of ${nbFeatures}):`;
-    sampleTitle.style.cssText = 'margin: 0 0 10px 0; font-size: 14px; font-weight: bold;';
+    sampleTitle.style.cssText = 'margin: 0 0 8px; font-size: 11px; font-weight: 700; color: var(--content_p1, #202124);';
     sampleSection.appendChild(sampleTitle);
 
     features.slice(0, sampleSize).forEach((feature, index) => {
       const featureDiv = document.createElement('div');
-      featureDiv.style.cssText = 'margin-bottom: 15px; padding: 8px; background: rgba(255,255,255,0.1); border-radius: 3px; font-size: 12px;';
+      featureDiv.className = 'wme-qhni-sample-item';
       
       const featureTitle = document.createElement('div');
+      featureTitle.className = 'wme-qhni-sample-title';
       featureTitle.textContent = `Feature ${index + 1}`;
-      featureTitle.style.cssText = 'font-weight: bold; margin-bottom: 5px; color: #2196F3;';
       featureDiv.appendChild(featureTitle);
 
       if (feature.properties) {
         Object.entries(feature.properties).forEach(([key, value]) => {
           const propDiv = document.createElement('div');
-          propDiv.style.cssText = 'margin-left: 10px; padding: 2px 0; font-family: monospace;';
-          propDiv.innerHTML = `<span style="color: #4CAF50; font-weight: bold;">${key}:</span> <span style="color: inherit;">${value !== null && value !== undefined ? String(value) : 'null'}</span>`;
+          propDiv.className = 'wme-qhni-sample-prop';
+          const keySpan = document.createElement('span');
+          keySpan.className = 'wme-qhni-sample-key';
+          keySpan.textContent = `${key}: `;
+          const valSpan = document.createElement('span');
+          valSpan.textContent = value !== null && value !== undefined ? String(value) : 'null';
+          propDiv.appendChild(keySpan);
+          propDiv.appendChild(valSpan);
           featureDiv.appendChild(propDiv);
         });
       }
@@ -1226,27 +1957,29 @@ function presentFeaturesAttributesSDK(features, nbFeatures, attributeTypes) {
       sampleSection.appendChild(featureDiv);
     });
 
-    modal.appendChild(sampleSection);
+    body.appendChild(sampleSection);
 
     // Attribute selection section
-    const selectionTitle = document.createElement('h4');
+    const selectionTitle = document.createElement('div');
     selectionTitle.textContent = 'Select Mapping:';
-    selectionTitle.style.cssText = 'margin: 15px 0 10px 0; font-size: 14px; font-weight: bold;';
-    modal.appendChild(selectionTitle);
+    selectionTitle.style.cssText = 'margin: 10px 0 4px; font-size: 12px; font-weight: 700; color: var(--content_p1, #202124);';
+    body.appendChild(selectionTitle);
 
     const selectors = {};
     attributeTypes.forEach(attrType => {
+      const selectId = `wme-qhni-attr-${attrType}`;
       const label = document.createElement('label');
+      label.className = 'wme-qhni-field-label';
+      label.htmlFor = selectId;
       const isRequired = attrType === 'number';
       const optionalText = isRequired ? '' : ' (optional)';
       const displayName = attrType === 'nepali' ? 'Nepali Name' : attrType.charAt(0).toUpperCase() + attrType.slice(1);
       label.textContent = `${displayName} attribute${optionalText}:`;
-      label.style.display = 'block';
-      label.style.marginTop = '10px';
-      modal.appendChild(label);
+      body.appendChild(label);
 
       const select = document.createElement('select');
-      select.style.cssText = 'width: 100%; padding: 5px; margin-top: 5px;';
+      select.id = selectId;
+      select.className = 'wme-qhni-select';
       
       const noneOption = document.createElement('option');
       noneOption.value = '';
@@ -1260,16 +1993,22 @@ function presentFeaturesAttributesSDK(features, nbFeatures, attributeTypes) {
         select.appendChild(option);
       });
 
-      modal.appendChild(select);
+      body.appendChild(select);
       selectors[attrType] = select;
     });
 
+    const cleanupModal = () => {
+      overlay.remove();
+      modal.remove();
+    };
+
     const buttonContainer = document.createElement('div');
-    buttonContainer.style.cssText = 'display: flex; gap: 10px; margin-top: 20px;';
+    buttonContainer.className = 'wme-qhni-modal-actions';
 
     const importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.className = 'wme-btn wme-btn-primary';
     importBtn.textContent = 'Import';
-    importBtn.style.cssText = 'flex: 1; padding: 10px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer;';
     importBtn.onclick = () => {
       const selectedAttrs = {};
       attributeTypes.forEach(attrType => {
@@ -1282,23 +2021,26 @@ function presentFeaturesAttributesSDK(features, nbFeatures, attributeTypes) {
         return;
       }
 
-      document.body.removeChild(overlay);
-      document.body.removeChild(modal);
+      cleanupModal();
       resolve(selectedAttrs);
     };
 
-    const cancelBtn = document.createElement('button');
-    cancelBtn.textContent = 'Cancel';
-    cancelBtn.style.cssText = 'flex: 1; padding: 10px; background: #f44336; color: white; border: none; border-radius: 4px; cursor: pointer;';
-    cancelBtn.onclick = () => {
-      document.body.removeChild(overlay);
-      document.body.removeChild(modal);
+    const cancelHandler = () => {
+      cleanupModal();
       reject('User cancelled');
     };
 
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'wme-btn wme-btn-danger';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.onclick = cancelHandler;
+    closeBtn.onclick = cancelHandler;
+
     buttonContainer.appendChild(importBtn);
     buttonContainer.appendChild(cancelBtn);
-    modal.appendChild(buttonContainer);
+    body.appendChild(buttonContainer);
+    modal.appendChild(body);
 
     document.body.appendChild(overlay);
     document.body.appendChild(modal);
@@ -1320,23 +2062,27 @@ async function parseFileFormat(fileContent, fileext, filename) {
         if (typeof GeoKMLer !== 'undefined') {
           const geoKMLer = new GeoKMLer();
           const kmlDoc = geoKMLer.read(fileContent);
-          geoJSON = geoKMLer.toGeoJSON(kmlDoc, true);
+          // GeoKMLer v3.0+: dropElevation=true, style=false, castTypes=false (keep HN strings), rfc7946Winding=true
+          geoJSON = geoKMLer.toGeoJSON(kmlDoc, true, true, false, false, true);
         } else {
           throw new Error('KML parser not available');
         }
         break;
 
       case 'KMZ':
-        if (typeof GeoKMZer !== 'undefined') {
+        if (typeof GeoKMZer !== 'undefined' && typeof GeoKMLer !== 'undefined') {
           const geoKMZer = new GeoKMZer();
           const kmlContentsArray = await geoKMZer.read(fileContent);
+          if (!Array.isArray(kmlContentsArray) || kmlContentsArray.length === 0) {
+            throw new Error('Failed to extract KML content from KMZ archive');
+          }
           
           // KMZ can contain multiple KML files, merge them into one FeatureCollection
+          const geoKMLer = new GeoKMLer();
           const allFeatures = [];
           for (const { content } of kmlContentsArray) {
-            const geoKMLer = new GeoKMLer();
             const kmlDoc = geoKMLer.read(content);
-            const kmlGeoJSON = geoKMLer.toGeoJSON(kmlDoc, true);
+            const kmlGeoJSON = geoKMLer.toGeoJSON(kmlDoc, true, true, false, false, true);
             if (kmlGeoJSON.type === 'FeatureCollection') {
               allFeatures.push(...kmlGeoJSON.features);
             } else if (kmlGeoJSON.type === 'Feature') {
@@ -1348,7 +2094,7 @@ async function parseFileFormat(fileContent, fileext, filename) {
             features: allFeatures
           };
         } else {
-          throw new Error('KMZ parser not available');
+          throw new Error('KMZ/KML parser not available');
         }
         break;
 
@@ -1356,7 +2102,7 @@ async function parseFileFormat(fileContent, fileext, filename) {
         if (typeof GeoGPXer !== 'undefined') {
           const geoGPXer = new GeoGPXer();
           const gpxDoc = geoGPXer.read(fileContent);
-          geoJSON = geoGPXer.toGeoJSON(gpxDoc);
+          geoJSON = geoGPXer.toGeoJSON(gpxDoc, false);
         } else {
           throw new Error('GPX parser not available');
         }
@@ -1365,8 +2111,8 @@ async function parseFileFormat(fileContent, fileext, filename) {
       case 'GML':
         if (typeof GeoGMLer !== 'undefined') {
           const geoGMLer = new GeoGMLer();
-          const gmlDoc = geoGMLer.read(fileContent);
-          geoJSON = geoGMLer.toGeoJSON(gmlDoc);
+          const { xmlDoc, crsName } = geoGMLer.read(fileContent);
+          geoJSON = geoGMLer.toGeoJSON({ xmlDoc, crsName });
         } else {
           throw new Error('GML parser not available');
         }
@@ -1386,7 +2132,17 @@ async function parseFileFormat(fileContent, fileext, filename) {
         if (typeof GeoSHPer !== 'undefined') {
           const geoSHPer = new GeoSHPer();
           await geoSHPer.read(fileContent);
-          geoJSON = geoSHPer.toGeoJSON();
+          const shpResult = geoSHPer.toGeoJSON();
+          // GeoSHPer returns an Array of FeatureCollections when a ZIP contains multiple shapefiles
+          if (Array.isArray(shpResult)) {
+            geoJSON = {
+              type: 'FeatureCollection',
+              crs: shpResult[0]?.crs,
+              features: shpResult.flatMap(fc => fc?.features || [])
+            };
+          } else {
+            geoJSON = shpResult;
+          }
         } else {
           throw new Error('Shapefile parser not available');
         }
@@ -1557,10 +2313,10 @@ async function handleFileImport(file) {
         
         // Zoom to the uploaded features using the correct SDK method
         try {
-            wmeSDK.Map.setMapCenter({ 
+          await wmeSDK.Map.setMapCenter({ 
             lonLat: { lon: centerLon, lat: centerLat }, 
             zoomLevel: 19 
-            });
+          });
         } catch (e) {
           log('Error zooming to features: ' + e);
           WazeToastr.Alerts.warning('Zoom Notice', 'Please pan/zoom to the data location manually');
@@ -1596,7 +2352,7 @@ let Messages = function() {
   container.style.pointerEvents = 'none';
 
   return {
-    init: () => wmeSDK.Map.getMapViewportElement().appendChild(container),
+    init: async () => (await wmeSDK.Map.getMapViewportElement()).appendChild(container),
     add: (id, innerHTML, approximateSize) => {
       let message = document.createElement('div');
       message.style.margin = '5px auto';
@@ -1622,138 +2378,172 @@ let Messages = function() {
   };
 }();
 Messages.add('loading', '<i class="fa fa-pulse fa-spinner"></i> Loading address points', '300px');
-Messages.add('autocomplete', '⭐ <span class="qhni-number"></span> missing house <span class="qhni-unit"></span> visible. Autofill with Ctrl+space', '500px');
+Messages.add('autocomplete', '⭐ <span class="qhni-number"></span> missing house <span class="qhni-unit"></span> visible. <span class="qhni-shortcut"></span>', '500px');
 
 let Shortcut = function() {
-  const SHORTCUT_ID = "QuickHNImporterAutocomplete";
+  const AUTOCOMPLETE_ID = "QuickHNImporterAutocomplete";
+  const AUTOCOMPLETE_STORAGE = "qhni-autocomplete-shortcut";
+  const TOGGLE_MODE_ID = "QuickHNImporterToggleMode";
+  const TOGGLE_MODE_STORAGE = "qhni-toggle-mode-shortcut";
   let added = false;
-  let callback = () => {
-    autocompleteFeatures.forEach(feature => {
-      // Try to find nearest segment with name match to latch to
-      let nearestSegment = findNearestSegment(feature, true);
-      if (!nearestSegment) {
-        nearestSegment = findNearestSegment(feature, false);
-      }
-      // Store house number
-      wmeSDK.DataModel.HouseNumbers.addHouseNumber({
-        number: feature.properties.number,
-        point: feature.geometry,
-        segmentId: nearestSegment.id
-      });
-      // Add to streetNumbers
-      let nameMatches = feature.properties.street ? wmeSDK.DataModel.Streets.getAll().filter(street => street.name.toLowerCase() == feature.properties.street.toLowerCase()).length > 0 : false;
-      if (nameMatches) {
-        const normalizedStreet = normalizeNepalStreetName(feature.properties.street).toLowerCase();
-        if (!streetNumbers.has(normalizedStreet)) {
-          streetNumbers.set(normalizedStreet, new Set());
-        }
-        streetNumbers.get(normalizedStreet).add(simplifyNumber(feature.properties.number));
-      }
-    });
-    Messages.hide('autocomplete');
-    wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
+
+  const loadSavedShortcut = (storageKey) => {
+    try {
+      const saved = localStorage.getItem(storageKey);
+      return saved ? JSON.parse(saved) : null;
+    } catch (e) {
+      return null;
+    }
   };
+
+  const resolveSavedKeys = async (storageKey) => {
+    const saved = loadSavedShortcut(storageKey);
+    if (!saved) return null;
+    const candidates = typeof WMEKeyCodes !== 'undefined'
+      ? WMEKeyCodes.comboCandidates(saved)
+      : [saved.combo || saved.keys].filter(Boolean);
+    for (const candidate of candidates) {
+      if (!(await wmeSDK.Shortcuts.areShortcutKeysInUse({ shortcutKeys: candidate }))) {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
+  const saveShortcut = async (shortcutId, storageKey) => {
+    if (!added || !wmeSDK) return null;
+    try {
+      const allShortcuts = await wmeSDK.Shortcuts.getAllShortcuts();
+      const entry = allShortcuts.find(s => s.shortcutId === shortcutId);
+      if (!entry || !entry.shortcutKeys) {
+        localStorage.removeItem(storageKey);
+        return null;
+      }
+      const record = typeof WMEKeyCodes !== 'undefined'
+        ? WMEKeyCodes.normalize(entry.shortcutKeys)
+        : { raw: null, combo: entry.shortcutKeys, keys: entry.shortcutKeys };
+      localStorage.setItem(storageKey, JSON.stringify(record));
+      return record;
+    } catch (e) {
+      return null;
+    }
+  };
+
+  let autocompleteCallback = async () => {
+    if (!autocompleteFeatures.length) {
+      return;
+    }
+    const allStreets = await wmeSDK.DataModel.Streets.getAll();
+    const normalizedStreetSet = new Set(allStreets.map(street => normalizeNepalStreetName(street.name).toLowerCase()));
+    const addedList = [];
+    for (const feature of autocompleteFeatures) {
+      // Try to find nearest segment with name match to latch to
+      let nearestSegment = await findNearestSegment(feature, true);
+      if (!nearestSegment) {
+        nearestSegment = await findNearestSegment(feature, false);
+      }
+      if (!nearestSegment) {
+        continue;
+      }
+      if (shouldAddAsRpp(feature)) {
+        try {
+          await createRppForFeature(nearestSegment, feature, false);
+          if (isHideAddedRppEnabled()) {
+            await wmeSDK.Map.removeFeatureFromLayer({ layerName: LAYER_NAME, featureId: feature.id });
+          } else {
+            addedList.push(feature);
+          }
+        } catch (err) {
+          log('Error creating RPP during autofill: ' + err);
+        }
+      } else {
+        // Store house number
+        await wmeSDK.DataModel.HouseNumbers.addHouseNumber({
+          number: feature.properties.number,
+          point: feature.geometry,
+          segmentId: nearestSegment.id
+        });
+        // Add to streetNumbers
+        if (feature.properties.street) {
+          const normalizedStreet = normalizeNepalStreetName(feature.properties.street).toLowerCase();
+          if (normalizedStreetSet.has(normalizedStreet)) {
+            if (!streetNumbers.has(normalizedStreet)) {
+              streetNumbers.set(normalizedStreet, new Set());
+            }
+            streetNumbers.get(normalizedStreet).add(simplifyNumber(feature.properties.number));
+          }
+        }
+        addedList.push(feature);
+      }
+    }
+    Messages.hide('autocomplete');
+    await wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
+    await applyClickThroughToAddedFeatures(addedList);
+  };
+
   return {
-    activate: () => {
+    activate: async () => {
       if (added) {
         return;
       }
-      added = true;
-      wmeSDK.Shortcuts.createShortcut({
-        shortcutKeys: "C+32",
-        shortcutId: SHORTCUT_ID,
-        description: "",
-        callback: callback
+      const [autoKeys, toggleKeys] = await Promise.all([
+        resolveSavedKeys(AUTOCOMPLETE_STORAGE),
+        resolveSavedKeys(TOGGLE_MODE_STORAGE)
+      ]);
+      await wmeSDK.Shortcuts.createShortcut({
+        shortcutKeys: autoKeys,
+        shortcutId: AUTOCOMPLETE_ID,
+        description: "Autofill missing visible house numbers",
+        callback: autocompleteCallback
       });
+      await wmeSDK.Shortcuts.createShortcut({
+        shortcutKeys: toggleKeys,
+        shortcutId: TOGGLE_MODE_ID,
+        description: "Toggle House Number / RPP add mode",
+        callback: () => toggleAddMode(true)
+      });
+      added = true;
     },
-    deactivate: () => {
+    getDisplayKey: async () => {
+      const record = await saveShortcut(AUTOCOMPLETE_ID, AUTOCOMPLETE_STORAGE);
+      return record?.combo || record?.keys || null;
+    },
+    deactivate: async () => {
       if (!added) {
         return;
       }
+      await Promise.all([
+        saveShortcut(AUTOCOMPLETE_ID, AUTOCOMPLETE_STORAGE),
+        saveShortcut(TOGGLE_MODE_ID, TOGGLE_MODE_STORAGE)
+      ]);
       added = false;
-      wmeSDK.Shortcuts.deleteShortcut({
-        shortcutId: SHORTCUT_ID
-      });
+      for (const id of [AUTOCOMPLETE_ID, TOGGLE_MODE_ID]) {
+        try {
+          await wmeSDK.Shortcuts.deleteShortcut({ shortcutId: id });
+        } catch (e) {}
+      }
     }
   };
 }();
 
 let Repository = function() {
-  let groups = [];
   let directory = new Map();
-  let toIndex = (lon, lat) => [ Math.floor(lon * 100), Math.floor(lat * 200) ];
-  let toCoord = (x, y) => [ x / 100, y / 200 ];
-  let sources = [];
-  let getData = (x, y) => {
-    let cell = groups[x] ? groups[x][y] : undefined;
-    // Data already loaded
-    if (cell instanceof Array) {
-      return new Promise((resolve, reject) => { resolve(cell) });
-    }
-    // Data still loading in parallel
-    if (cell instanceof Promise) {
-      return cell;
-    }
-    // No data found, start loading
-    let promise = new Promise((resolve, reject) => {
-      let [ left, top ] = toCoord(x, y);
-      let right = left + 0.01,
-          bottom = top - 0.005;
-      Promise.all(sources.map(source => source(left, bottom, right, top))).then(newFeatureGroups => {
-        groups[x][y] = [];
-        newFeatureGroups.forEach(newFeatures => newFeatures.forEach(newFeature => {
-          groups[x][y].push(newFeature);
-          directory.set(newFeature.id, newFeature);
-        }));
-        resolve([].concat(... newFeatureGroups));
-      });
-    });
-    // Create multidimensional array entry, if needed
-    if (!groups[x]) {
-      groups[x] = [];
-    }
-    if (!groups[x][y]) {
-      groups[x][y] = promise;
-    }
-    return promise;
-  };
 
   return {
-    addSource: (source) => sources.push(source),
     getExtentData: async function(extent) {
       let features = [];
-      let sanityLimit = 10;
-      let [ left, bottom ] = toIndex(extent[0], extent[1]),
-          [ right, top ] = toIndex(extent[2], extent[3]);
-      for (let x = left; x <= right; x += 1) {
-        for (let y = top + 1; y >= bottom; y -= 1) {
-          sanityLimit--;
-          if (sanityLimit <= 0) {
-            log("  ⚠️ sanity limit reached while retrieving data");
-            break;
-          }
-          let cellData = await getData(x, y);
-          features = features.concat(cellData);
-        }
-      }
-      
+      const [extLeft, extBottom, extRight, extTop] = extent;
+
       // Add uploaded file features that are within extent
       if (uploadedFileFeatures && uploadedFileFeatures.length > 0) {
         if (debug) {
           log(`Processing ${uploadedFileFeatures.length} uploaded features for extent`);
         }
-        // Use a simpler and more reliable bounding box check
-        const [extLeft, extBottom, extRight, extTop] = extent;
-        
-        const fileFeatures = uploadedFileFeatures.filter((feature, index) => {
+        const fileFeatures = uploadedFileFeatures.filter((feature) => {
           try {
             const [lon, lat] = feature.geometry.coordinates;
-            
-            // Check if point is within extent bounds
             const inBounds = lon >= extLeft && lon <= extRight && lat >= extBottom && lat <= extTop;
-            
             if (inBounds) {
-              // Add to directory for getFeatureById to work
               directory.set(feature.id, feature);
             }
             return inBounds;
@@ -1761,26 +2551,21 @@ let Repository = function() {
             return false;
           }
         });
-        
         if (debug) {
           log(`Found ${fileFeatures.length} uploaded features within current extent`);
         }
-        
         features = features.concat(fileFeatures);
       }
-      
+
       // Add URL features that are within extent
       if (urlFeatures && urlFeatures.length > 0) {
         if (debug) {
           log(`Processing ${urlFeatures.length} URL features for extent`);
         }
-        const [extLeft, extBottom, extRight, extTop] = extent;
-        
         const urlFeaturesInExtent = urlFeatures.filter((feature) => {
           try {
             const [lon, lat] = feature.geometry.coordinates;
             const inBounds = lon >= extLeft && lon <= extRight && lat >= extBottom && lat <= extTop;
-            
             if (inBounds) {
               directory.set(feature.id, feature);
             }
@@ -1789,17 +2574,15 @@ let Repository = function() {
             return false;
           }
         });
-        
         if (debug) {
           log(`Found ${urlFeaturesInExtent.length} URL features within current extent`);
         }
-        
         features = features.concat(urlFeaturesInExtent);
       }
-      
+
       // Remove duplicate municipality+street+number combinations (mostly boxes at the same location)
       let processedHouseNumbers = new Set();
-      let dedupedFeatures = features.filter((feature) => {
+      return features.filter((feature) => {
         let houseNumberKey = feature.properties.municipality + "|" + feature.properties.street + "|" + feature.properties.number;
         if (!processedHouseNumbers.has(houseNumberKey)) {
           processedHouseNumbers.add(houseNumberKey);
@@ -1807,53 +2590,17 @@ let Repository = function() {
         }
         return false;
       });
-      return dedupedFeatures;
-    },
-    cull: () => {
-      groups.forEach((col, xIndex) => {
-        col.forEach((row, yIndex) => {
-          if (turf.distance(toCoord(xIndex, yIndex), Object.values(wmeSDK.Map.getMapCenter())) > 1) {
-            row.forEach((feature) => {
-              wmeSDK.Map.removeFeatureFromLayer({
-                layerName: LAYER_NAME,
-                featureId: feature.id
-              });
-              directory.delete(feature.id);
-            });
-            col.splice(yIndex, 1);
-            if (col.length == 0) {
-              groups.splice(xIndex, 1);
-            }
-          }
-        })
-      });
     },
     getFeatureById: (featureId) => directory.get(featureId),
     getDirectory: () => directory,
-    getFeatures: (filterFunction) => {
-      groups.forEach((col, xIndex) => {
-        col.forEach((row, yIndex) => {
-          // Add to a collection to return if match is found
-        });
-      });
-    },
-    clearAll: () => {
-      // Clear all cached data for complete cleanup
-      groups.forEach((col) => {
-        col.forEach((row) => {
-          row.forEach((feature) => {
-            try {
-              wmeSDK.Map.removeFeatureFromLayer({
-                layerName: LAYER_NAME,
-                featureId: feature.id
-              });
-            } catch (e) {}
-          });
-        });
-      });
-      groups = [];
+    clearAll: async () => {
+      if (wmeSDK) {
+        try {
+          await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+        } catch (e) {}
+      }
       directory.clear();
-      
+
       // NOTE: We do NOT clear uploadedFileFeatures or urlFeatures arrays here
       // because they contain persistent data loaded from IndexedDB.
       // Those arrays should only be cleared explicitly via their respective
@@ -1862,117 +2609,139 @@ let Repository = function() {
   };
 }();
   
-// Create file upload UI in sidebar
-function createFileUploadUI() {
-  wmeSDK.Sidebar.registerScriptTab().then(({ tabLabel, tabPane }) => {
+// Helper to update the sidebar status box consistently across light & dark themes
+function setUploadStatus(text, tone = 'idle') {
+  const status = document.getElementById('qhni-upload-status');
+  if (!status) return;
+  status.textContent = text;
+  status.className = 'wme-qhni-status' + (tone !== 'idle' ? ` is-${tone}` : '');
+}
+
+// Create file upload UI in sidebar (wme-ui Mode A)
+async function createFileUploadUI() {
+  try {
+    injectQhniStyles();
+    const { tabLabel, tabPane } = await wmeSDK.Sidebar.registerScriptTab();
     tabLabel.textContent = '🏠QHN4NP';
     tabLabel.title = 'Quick HN Importer for NP';
 
-    // Create container for the tab content
+    // Panel root
     const container = document.createElement('div');
     container.id = 'qhni-file-upload-container';
-    container.style.cssText = 'padding: auto; font-family: Arial, sans-serif;';
+    container.className = 'wme-script-panel wme-qhni-panel';
 
-    const title = document.createElement('div');
-    title.textContent = 'Quick HN Importer for NP';
-    title.style.cssText = 'text-align: center; font-weight: bold; font-size: 16px;';
-    container.appendChild(title);
+    // House crimson script heading
+    const header = document.createElement('div');
+    header.className = 'wme-header';
+    const headerTitle = document.createElement('a');
+    headerTitle.className = 'wme-header-title';
+    headerTitle.href = 'https://greasyfork.org/en/scripts/566190-wme-quick-hn-importer-for-np';
+    headerTitle.target = '_blank';
+    headerTitle.rel = 'noopener noreferrer';
+    headerTitle.textContent = 'Quick HN Importer for NP';
+    header.appendChild(headerTitle);
 
-    const version = document.createElement('div');
-    version.innerHTML = 'Current Version ' + `${scriptVersion}`;
-    version.style.cssText = 'text-align: center; font-size: 0.9em; margin-bottom: 15px; border-bottom: 2px solid #4CAF50; padding-bottom: 5px;';
-    container.appendChild(version);
+    const version = document.createElement('span');
+    version.className = 'wme-header-version';
+    version.textContent = `v${scriptVersion}`;
+    header.appendChild(version);
+    container.appendChild(header);
 
-    const info = document.createElement('div');
-    info.textContent = 'Import house numbers from various file formats';
-    info.style.cssText = 'text-align: center; font-size: 12px; margin-bottom: 15px; line-height: 1.4;';
-    container.appendChild(info);
+    // Status box
+    const status = document.createElement('div');
+    status.id = 'qhni-upload-status';
+    status.className = 'wme-qhni-status';
+    if (uploadedFileFeatures.length > 0 && urlFeatures.length > 0) {
+      status.textContent = `✅ File: ${uploadedFileFeatures.length} features | URL: ${urlFeatures.length} features`;
+      status.classList.add('is-ok');
+    } else if (uploadedFileFeatures.length > 0) {
+      status.textContent = `✅ Restored ${uploadedFileFeatures.length} features from previous session`;
+      status.classList.add('is-ok');
+    } else if (urlFeatures.length > 0) {
+      status.textContent = `✅ Restored ${urlFeatures.length} Metric House features`;
+      status.classList.add('is-ok');
+    } else {
+      status.textContent = 'No file loaded';
+    }
+    container.appendChild(status);
 
-    const formatsLabel = document.createElement('div');
-    formatsLabel.textContent = 'Supported formats:';
-    formatsLabel.style.cssText = 'font-size: 11px; font-weight: bold; margin-bottom: 5px;';
-    container.appendChild(formatsLabel);
+    // Card 1: File Import
+    const importCard = document.createElement('div');
+    importCard.className = 'wme-card';
+    importCard.innerHTML = '<div class="wme-card-header"><span class="wme-card-title">File Import</span></div>';
+    const importBody = document.createElement('div');
+    importBody.className = 'wme-card-body';
 
     const formats = document.createElement('div');
-    formats.textContent = 'GeoJSON, KML, KMZ, GML, GPX, WKT, ZIP (Shapefile)';
-    formats.style.cssText = 'font-size: 10px; margin-bottom: 15px; padding: 5px; background: inherit; border-radius: 4px;';
-    container.appendChild(formats);
+    formats.className = 'wme-qhni-formats';
+    formats.innerHTML = '<strong>Formats:</strong> GeoJSON, KML, KMZ, GML, GPX, WKT, ZIP (Shapefile)';
+    importBody.appendChild(formats);
 
     const fileInput = document.createElement('input');
     fileInput.type = 'file';
     fileInput.id = 'qhni-file-input';
     fileInput.accept = '.geojson,.json,.kml,.kmz,.gml,.gpx,.wkt,.zip';
-    fileInput.style.cssText = 'display: none;';
-    container.appendChild(fileInput);
+    fileInput.style.display = 'none';
+    importBody.appendChild(fileInput);
 
     const uploadBtn = document.createElement('button');
+    uploadBtn.type = 'button';
+    uploadBtn.className = 'wme-btn wme-btn-success';
     uploadBtn.textContent = '📁 Choose File';
-    uploadBtn.style.cssText = 'width: 100%; padding: 10px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; margin-bottom: 8px; font-weight: bold; font-size: 13px;';
-    uploadBtn.onmouseover = () => uploadBtn.style.background = '#45a049';
-    uploadBtn.onmouseout = () => uploadBtn.style.background = '#4CAF50';
     uploadBtn.onclick = () => fileInput.click();
-    container.appendChild(uploadBtn);
+    importBody.appendChild(uploadBtn);
+
+    const offsetBtn = document.createElement('button');
+    offsetBtn.type = 'button';
+    offsetBtn.className = 'wme-btn wme-btn-primary';
+    offsetBtn.textContent = '↕️ Configure Offset';
+    offsetBtn.onclick = () => showHNLayerOffsetDialog();
+    importBody.appendChild(offsetBtn);
 
     const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'wme-btn wme-btn-danger';
     clearBtn.textContent = '🗑️ Clear Uploaded Data';
-    clearBtn.style.cssText = 'width: 100%; padding: 10px; background: #f44336; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 13px; margin-bottom: 15px;';
-    clearBtn.onmouseover = () => clearBtn.style.background = '#da190b';
-    clearBtn.onmouseout = () => clearBtn.style.background = '#f44336';
     clearBtn.onclick = async () => {
       await clearUploadedData();
-      // Update the button's display based on remaining data
-      const status = document.getElementById('qhni-upload-status');
-      if (status && urlFeatures.length > 0) {
-        status.textContent = `✅ Restored ${urlFeatures.length} Metric House features`;
-        status.style.color = '#4CAF50';
-        status.style.borderLeftColor = '#4CAF50';
-      }
     };
-    container.appendChild(clearBtn);
+    importBody.appendChild(clearBtn);
 
-    // Offset Controls Section
-    const offsetBtn = document.createElement('button');
-    offsetBtn.textContent = '↕️ Configure Offset';
-    offsetBtn.style.cssText = 'width: 100%; padding: 10px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 13px; margin-bottom: 15px;';
-    offsetBtn.onmouseover = () => offsetBtn.style.background = '#0b7dda';
-    offsetBtn.onmouseout = () => offsetBtn.style.background = '#2196F3';
-    offsetBtn.onclick = () => showHNLayerOffsetDialog();
-    container.appendChild(offsetBtn);
+    importCard.appendChild(importBody);
+    container.appendChild(importCard);
 
-    // Separator
-    const separator = document.createElement('div');
-    separator.style.cssText = 'border-top: 1px solid #ddd; margin: 15px 0;';
-    container.appendChild(separator);
+    // Card 2: URL Data Source
+    const urlCard = document.createElement('div');
+    urlCard.className = 'wme-card';
+    urlCard.innerHTML = '<div class="wme-card-header"><span class="wme-card-title">URL Data Source</span></div>';
+    const urlBody = document.createElement('div');
+    urlBody.className = 'wme-card-body';
 
-    // URL Source section
-    const urlSourceLabel = document.createElement('div');
-    urlSourceLabel.textContent = 'URL Data Source:';
-    urlSourceLabel.style.cssText = 'font-size: 11px; font-weight: bold; margin-bottom: 8px;';
-    container.appendChild(urlSourceLabel);
-
-    // Checkbox container
-    const checkboxContainer = document.createElement('div');
-    checkboxContainer.style.cssText = 'display: flex; align-items: center; padding: 8px; background: inherit; border-radius: 4px; margin-bottom: 5px;';
-    container.appendChild(checkboxContainer);
+    const checkboxRow = document.createElement('div');
+    checkboxRow.className = 'wme-layer-row';
 
     const urlCheckbox = document.createElement('input');
     urlCheckbox.type = 'checkbox';
     urlCheckbox.id = 'qhni-url-source-checkbox';
+    urlCheckbox.className = 'wme-checkbox';
     urlCheckbox.checked = localStorage.getItem('qhni-enable-url-source') === 'true';
-    urlCheckbox.style.cssText = 'margin-right: 8px; cursor: pointer;';
-    checkboxContainer.appendChild(urlCheckbox);
+    checkboxRow.appendChild(urlCheckbox);
 
     const checkboxLabel = document.createElement('label');
     checkboxLabel.htmlFor = 'qhni-url-source-checkbox';
+    checkboxLabel.className = 'wme-layer-label';
     checkboxLabel.textContent = 'Load Metric House for LMC';
-    checkboxLabel.style.cssText = 'font-size: 11px; cursor: pointer; user-select: none;';
-    checkboxContainer.appendChild(checkboxLabel);
+    checkboxRow.appendChild(checkboxLabel);
+    urlBody.appendChild(checkboxRow);
 
-    // URL info
     const urlInfo = document.createElement('div');
-    urlInfo.textContent = 'Loads house numbers from Lalitpur Metropolitan City API';
-    urlInfo.style.cssText = 'font-size: 10px; color: inherit; padding: 5px; background: inherit; border-radius: 4px;';
-    container.appendChild(urlInfo);
+    urlInfo.className = 'wme-qhni-hint';
+    urlInfo.style.marginBottom = '0';
+    urlInfo.textContent = 'Loads house numbers from Lalitpur Metropolitan City API.';
+    urlBody.appendChild(urlInfo);
+
+    urlCard.appendChild(urlBody);
+    container.appendChild(urlCard);
 
     // Handle checkbox state change - load or unload URL data
     urlCheckbox.addEventListener('change', async () => {
@@ -1982,21 +2751,16 @@ function createFileUploadUI() {
       log(`[URL-Checkbox] Saved state to localStorage: ${isChecked}`);
       
       if (isChecked) {
-        // Load URL data
         log('[URL-Checkbox] Starting URL data load process');
         try {
-          status.textContent = '⏳ Loading Metric House data...';
-          status.style.color = '#ff9800';
-          status.style.borderLeftColor = '#ff9800';
+          setUploadStatus('⏳ Loading Metric House data...', 'warn');
           
           log('[URL-Checkbox] Calling fetchMetricHouseData()');
           const features = await fetchMetricHouseData();
           urlFeatures = features;
           log(`[URL-Checkbox] Fetch completed: ${features.length} features received`);
           
-          // Only proceed with storage and success messages if features were actually loaded
           if (features.length > 0) {
-            // Store to IndexedDB
             log('[URL-Checkbox] Storing features to IndexedDB');
             await storeURLFeatures();
             log('[URL-Checkbox] Storage completed');
@@ -2004,31 +2768,25 @@ function createFileUploadUI() {
             WazeToastr.Alerts.success('Data Loaded', `Loaded ${features.length} Metric House features from LMC`);
             
             if (uploadedFileFeatures.length > 0) {
-              status.textContent = `✅ File: ${uploadedFileFeatures.length} features | URL: ${urlFeatures.length} features`;
+              setUploadStatus(`✅ File: ${uploadedFileFeatures.length} features | URL: ${urlFeatures.length} features`, 'ok');
               log(`[URL-Checkbox] Status: Combined ${uploadedFileFeatures.length} file + ${urlFeatures.length} URL features`);
             } else {
-              status.textContent = `✅ Loaded ${urlFeatures.length} Metric House features`;
+              setUploadStatus(`✅ Loaded ${urlFeatures.length} Metric House features`, 'ok');
               log(`[URL-Checkbox] Status: ${urlFeatures.length} URL features only`);
             }
-            status.style.color = '#4CAF50';
-            status.style.borderLeftColor = '#4CAF50';
             
-            // Update layer to show new data
             log('[URL-Checkbox] Calling updateLayer() to display features');
-            updateLayer();
+            await updateLayer();
             log('[URL-Checkbox] URL data load process completed successfully');
           } else {
-            // No features loaded (likely outside boundary) - revert checkbox
             log('[URL-Checkbox] No features loaded, reverting checkbox state');
             urlCheckbox.checked = false;
             localStorage.setItem('qhni-enable-url-source', 'false');
             
             if (uploadedFileFeatures.length > 0) {
-              status.textContent = `✅ Restored ${uploadedFileFeatures.length} features from file`;
+              setUploadStatus(`✅ Restored ${uploadedFileFeatures.length} features from file`, 'ok');
             } else {
-              status.textContent = 'No file loaded';
-              status.style.color = '#666';
-              status.style.borderLeftColor = '#ddd';
+              setUploadStatus('No file loaded', 'idle');
             }
             log('[URL-Checkbox] No features loaded, checkbox disabled');
           }
@@ -2041,22 +2799,18 @@ function createFileUploadUI() {
           log('[URL-Checkbox] Reverted checkbox state due to error');
           
           if (uploadedFileFeatures.length > 0) {
-            status.textContent = `✅ Restored ${uploadedFileFeatures.length} features from file`;
+            setUploadStatus(`✅ Restored ${uploadedFileFeatures.length} features from file`, 'ok');
           } else {
-            status.textContent = 'No file loaded';
+            setUploadStatus('No file loaded', 'idle');
           }
-          status.style.color = '#4CAF50';
-          status.style.borderLeftColor = '#4CAF50';
         }
       } else {
-        // Unload URL data
         log('[URL-Checkbox] Starting URL data unload process');
         try {
           log(`[URL-Checkbox] Current URL features in memory: ${urlFeatures.length}`);
           
-          // Clear all features from the layer first
           log('[URL-Checkbox] Clearing all features from layer');
-          wmeSDK.Map.removeAllFeaturesFromLayer({
+          await wmeSDK.Map.removeAllFeaturesFromLayer({
             layerName: LAYER_NAME
           });
           log('[URL-Checkbox] Layer cleared');
@@ -2068,18 +2822,15 @@ function createFileUploadUI() {
           WazeToastr.Alerts.info('Data Removed', 'Metric House data removed from display');
           
           if (uploadedFileFeatures.length > 0) {
-            status.textContent = `✅ Restored ${uploadedFileFeatures.length} features from file`;
+            setUploadStatus(`✅ Restored ${uploadedFileFeatures.length} features from file`, 'ok');
             log(`[URL-Checkbox] Status: ${uploadedFileFeatures.length} file features remaining`);
           } else {
-            status.textContent = 'No file loaded';
+            setUploadStatus('No file loaded', 'idle');
             log('[URL-Checkbox] Status: No features remaining');
           }
-          status.style.color = '#4CAF50';
-          status.style.borderLeftColor = '#4CAF50';
           
-          // Update layer to show only remaining data (uploaded files)
           log('[URL-Checkbox] Calling updateLayer() to refresh display');
-          updateLayer();
+          await updateLayer();
           log('[URL-Checkbox] URL data unload process completed successfully');
         } catch (error) {
           log('[URL-Checkbox] ERROR during unload: ' + error);
@@ -2088,77 +2839,237 @@ function createFileUploadUI() {
       }
     });
 
-    const status = document.createElement('div');
-    status.id = 'qhni-upload-status';
-    status.style.cssText = 'font-size: 11px; padding: 10px; color: inherit; background: rgb(109, 109, 109); border-radius: 4px; min-height: 20px; border-left: 3px solid #ddd;';
-    
-    // Check if there are restored features from previous session
-    if (uploadedFileFeatures.length > 0 && urlFeatures.length > 0) {
-      status.textContent = `✅ File: ${uploadedFileFeatures.length} features | URL: ${urlFeatures.length} features`;
-      status.style.color = '#4CAF50';
-      status.style.borderLeftColor = '#4CAF50';
-    } else if (uploadedFileFeatures.length > 0) {
-      status.textContent = `✅ Restored ${uploadedFileFeatures.length} features from previous session`;
-      status.style.color = '#4CAF50';
-      status.style.borderLeftColor = '#4CAF50';
-    } else if (urlFeatures.length > 0) {
-      status.textContent = `✅ Restored ${urlFeatures.length} Metric House features`;
-      status.style.color = '#4CAF50';
-      status.style.borderLeftColor = '#4CAF50';
-    } else {
-      status.textContent = 'No file loaded';
-    }
-    
-    container.appendChild(status);
-
     fileInput.addEventListener('change', async (e) => {
       const file = e.target.files[0];
       if (!file) return;
 
-      status.textContent = '⏳ Processing file...';
-      status.style.color = '#ff9800';
-      status.style.borderLeftColor = '#ff9800';
+      setUploadStatus('⏳ Processing file...', 'warn');
 
       try {
         const features = await handleFileImport(file);
         
         if (urlFeatures.length > 0) {
-          status.textContent = `✅ File: ${features.length} features | URL: ${urlFeatures.length} features`;
+          setUploadStatus(`✅ File: ${features.length} features | URL: ${urlFeatures.length} features`, 'ok');
         } else {
-          status.textContent = `✅ Loaded ${features.length} features from ${file.name}`;
+          setUploadStatus(`✅ Loaded ${features.length} features from ${file.name}`, 'ok');
         }
-        status.style.color = '#4CAF50';
-        status.style.borderLeftColor = '#4CAF50';
         
         // Wait for zoom to complete, then update layer
         setTimeout(() => {
           updateLayer();
         }, 1000);
       } catch (error) {
-        status.textContent = `❌ Failed to load file: ${error.message || 'Unknown error'}`;
-        status.style.color = '#f44336';
-        status.style.borderLeftColor = '#f44336';
+        setUploadStatus(`❌ Failed to load file: ${error.message || 'Unknown error'}`, 'err');
       }
 
       // Reset file input
       fileInput.value = '';
     });
 
-    // Separator
-    const separatorInfo = document.createElement('div');
-    separatorInfo.style.cssText = 'border-top: 1px solid #ddd; margin: 15px 0;';
-    container.appendChild(separatorInfo);
-        
-   // Information about Name matchmaking
-  const infoNames = document.createElement('div');
-  infoNames.innerHTML = 'These below are matched and replaced accordingly:<br><b>Marg <i class="fa fa-arrow-right"></i> Marga</b><br><b>Street <i class="fa fa-arrow-right"></i> St</b><br><b>Road <i class="fa fa-arrow-right"></i> Rd</b><br><b>Saraswoti <i class="fa fa-arrow-right"></i> Saraswati</b><br><br><b>Note:</b><br>1. For Nepali text, ensure the correct attribute is selected in settings.<br>2. The Tooltip displays the original street name from the file or URL for reference and should not be used to naming the street in WME if the name does not match existing segments.<br>3. Always verify with local community leadership before adding or modifying street names or adding new streets in WME.';
-  infoNames.style.cssText = 'font-size: 12px; color: inherit; padding: 5px; background: inherit; border-radius: 4px;';
-    container.appendChild(infoNames);
+    // Card 3: Add Mode & RPP Support
+    const rppCard = document.createElement('div');
+    rppCard.className = 'wme-card';
+    rppCard.innerHTML = '<div class="wme-card-header"><span class="wme-card-title">Add Mode &amp; RPP</span></div>';
+    const rppBody = document.createElement('div');
+    rppBody.className = 'wme-card-body';
+
+    const modeTabs = document.createElement('div');
+    modeTabs.className = 'wme-tabs';
+    modeTabs.setAttribute('role', 'group');
+    modeTabs.setAttribute('aria-label', 'Click add mode');
+
+    const currentMode = getAddMode();
+    [
+      ['qhni-mode-hn', 'hn', '🔢 HN'],
+      ['qhni-mode-rpp', 'rpp', '🏡 RPP'],
+      ['qhni-mode-auto', 'auto', '✨ Auto']
+    ].forEach(([id, modeVal, label]) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = id;
+      btn.className = 'wme-tab' + (currentMode === modeVal ? ' wme-tab-active' : '');
+      btn.setAttribute('aria-pressed', String(currentMode === modeVal));
+      btn.textContent = label;
+      btn.onclick = () => setAddMode(modeVal, false);
+      modeTabs.appendChild(btn);
+    });
+    rppBody.appendChild(modeTabs);
+
+    const modeHint = document.createElement('div');
+    modeHint.className = 'wme-qhni-hint';
+    modeHint.textContent = 'Auto: plain/hyphenated (10, 261-1) → HN; slash (301/60-1, 200/1) → RPP.';
+    rppBody.appendChild(modeHint);
+
+    const lockRow = document.createElement('div');
+    lockRow.className = 'wme-qhni-select-row';
+    const lockLabel = document.createElement('label');
+    lockLabel.htmlFor = 'qhni-rpp-lock-select';
+    lockLabel.className = 'wme-qhni-select-label';
+    lockLabel.textContent = 'Auto-lock new RPP:';
+    const lockSelect = document.createElement('select');
+    lockSelect.id = 'qhni-rpp-lock-select';
+    lockSelect.className = 'wme-qhni-select';
+    [
+      ['', 'None (default)'],
+      ['0', 'L1'],
+      ['1', 'L2'],
+      ['2', 'L3'],
+      ['3', 'L4'],
+      ['4', 'L5'],
+      ['5', 'L6']
+    ].forEach(([val, text]) => {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = text;
+      lockSelect.appendChild(opt);
+    });
+    const savedLockRank = getRppAutoLockRank();
+    lockSelect.value = savedLockRank !== null ? String(savedLockRank) : '';
+    lockSelect.addEventListener('change', () => {
+      localStorage.setItem('qhni-rpp-lock-rank', lockSelect.value);
+    });
+    lockRow.appendChild(lockLabel);
+    lockRow.appendChild(lockSelect);
+    rppBody.appendChild(lockRow);
+
+    const rppDedupRow = document.createElement('div');
+    rppDedupRow.className = 'wme-layer-row';
+    const rppDedupCheckbox = document.createElement('input');
+    rppDedupCheckbox.type = 'checkbox';
+    rppDedupCheckbox.id = 'qhni-rpp-dedup-checkbox';
+    rppDedupCheckbox.className = 'wme-checkbox';
+    rppDedupCheckbox.checked = isRppDuplicateCheckEnabled();
+    const rppDedupLabel = document.createElement('label');
+    rppDedupLabel.htmlFor = 'qhni-rpp-dedup-checkbox';
+    rppDedupLabel.className = 'wme-layer-label';
+    rppDedupLabel.textContent = 'Detect existing RPPs as duplicates';
+    rppDedupRow.appendChild(rppDedupCheckbox);
+    rppDedupRow.appendChild(rppDedupLabel);
+    rppBody.appendChild(rppDedupRow);
+
+    const hideRppRow = document.createElement('div');
+    hideRppRow.className = 'wme-layer-row';
+    const hideRppCheckbox = document.createElement('input');
+    hideRppCheckbox.type = 'checkbox';
+    hideRppCheckbox.id = 'qhni-hide-added-rpp-checkbox';
+    hideRppCheckbox.className = 'wme-checkbox';
+    hideRppCheckbox.checked = isHideAddedRppEnabled();
+    hideRppCheckbox.addEventListener('change', async () => {
+      localStorage.setItem('qhni-hide-added-rpp', String(hideRppCheckbox.checked));
+      await updateLayer();
+    });
+    const hideRppLabel = document.createElement('label');
+    hideRppLabel.htmlFor = 'qhni-hide-added-rpp-checkbox';
+    hideRppLabel.className = 'wme-layer-label';
+    hideRppLabel.textContent = 'Hide already-added RPP circles';
+    hideRppRow.appendChild(hideRppCheckbox);
+    hideRppRow.appendChild(hideRppLabel);
+    rppBody.appendChild(hideRppRow);
+
+    const placesNotice = document.createElement('div');
+    placesNotice.id = 'qhni-rpp-places-notice';
+    placesNotice.style.cssText = 'display: none; margin-top: 6px; padding: 6px 8px; border-radius: 4px; background: var(--surface_default, #f8f9fa); border: 1px solid var(--hairline, #dadce0); border-left: 3px solid #b26a00;';
+
+    const placesNoticeText = document.createElement('div');
+    placesNoticeText.className = 'wme-qhni-hint';
+    placesNoticeText.style.cssText = 'margin: 0 0 6px; color: #b26a00;';
+    placesNoticeText.textContent = 'Residential Places layer is off — enable it to detect existing RPPs.';
+    placesNotice.appendChild(placesNoticeText);
+
+    const enablePlacesBtn = document.createElement('button');
+    enablePlacesBtn.type = 'button';
+    enablePlacesBtn.className = 'wme-btn wme-btn-secondary';
+    enablePlacesBtn.textContent = 'Enable Residential Places';
+    enablePlacesBtn.onclick = async () => {
+      try {
+        const placesVisible = await wmeSDK.LayerSwitcher.getWMELayerVisibility({ layerName: 'places' });
+        if (!placesVisible) {
+          await wmeSDK.LayerSwitcher.setWMELayerVisibility({ layerName: 'places', visibility: true });
+        }
+        const residentialCheckbox = document.getElementById('layer-switcher-item_residential_places');
+        if (residentialCheckbox && !residentialCheckbox.checked) {
+          residentialCheckbox.click();
+        }
+        await updatePlacesLayerNotice();
+        await rebuildRppNumbers();
+        await updateLayer();
+      } catch (e) {
+        log('Error enabling Residential Places layer: ' + e);
+      }
+    };
+    placesNotice.appendChild(enablePlacesBtn);
+    rppBody.appendChild(placesNotice);
+
+    rppDedupCheckbox.addEventListener('change', async () => {
+      localStorage.setItem('qhni-enable-rpp-dedup', String(rppDedupCheckbox.checked));
+      await updatePlacesLayerNotice();
+      await rebuildRppNumbers();
+      await updateLayer();
+    });
+
+    rppCard.appendChild(rppBody);
+    container.appendChild(rppCard);
+
+    // Card 4: Collapsible Matching & Notes (persisted in localStorage)
+    const NOTES_STORAGE_KEY = 'qhni-card-notes-collapsed';
+    const notesCollapsed = localStorage.getItem(NOTES_STORAGE_KEY) === 'true';
+
+    const notesCard = document.createElement('div');
+    notesCard.className = 'wme-card wme-card-collapsible' + (notesCollapsed ? ' wme-card-collapsed' : '');
+
+    const notesHeader = document.createElement('div');
+    notesHeader.className = 'wme-card-header';
+    notesHeader.setAttribute('role', 'button');
+    notesHeader.setAttribute('tabindex', '0');
+    notesHeader.setAttribute('aria-expanded', String(!notesCollapsed));
+
+    const notesCaret = document.createElement('span');
+    notesCaret.className = 'wme-caret';
+    notesCaret.textContent = notesCollapsed ? '▸' : '▾';
+    notesHeader.appendChild(notesCaret);
+
+    const notesTitle = document.createElement('span');
+    notesTitle.className = 'wme-card-title';
+    notesTitle.textContent = 'Name Matching & Notes';
+    notesHeader.appendChild(notesTitle);
+
+    const toggleNotes = () => {
+      const isCollapsed = notesCard.classList.toggle('wme-card-collapsed');
+      notesHeader.setAttribute('aria-expanded', String(!isCollapsed));
+      notesCaret.textContent = isCollapsed ? '▸' : '▾';
+      localStorage.setItem(NOTES_STORAGE_KEY, String(isCollapsed));
+    };
+    notesHeader.addEventListener('click', toggleNotes);
+    notesHeader.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleNotes();
+      }
+    });
+
+    const notesBody = document.createElement('div');
+    notesBody.className = 'wme-card-body wme-qhni-notes';
+    notesBody.innerHTML =
+      '<div>Matched &amp; replaced automatically:</div>' +
+      '<div class="wme-qhni-rules">' +
+      '<b>Marg</b> <i class="fa fa-arrow-right"></i> <b>Marga</b><br>' +
+      '<b>Street</b> <i class="fa fa-arrow-right"></i> <b>St</b><br>' +
+      '<b>Road</b> <i class="fa fa-arrow-right"></i> <b>Rd</b><br>' +
+      '<b>Saraswoti</b> <i class="fa fa-arrow-right"></i> <b>Saraswati</b>' +
+      '</div>' +
+      '<div><b>Note:</b><br>' +
+      '1. For Nepali text, select the appropriate attribute during import.<br>' +
+      '2. Tooltips display the original street name from the file or URL for reference only.<br>' +
+      '3. Always verify with local community leadership before adding or modifying street names in WME.</div>';
+
+    notesCard.appendChild(notesHeader);
+    notesCard.appendChild(notesBody);
+    container.appendChild(notesCard);
     
     tabPane.appendChild(container);
-  }).catch(error => {
+  } catch (error) {
     log('Error registering sidebar tab: ' + error);
-  });
+  }
 }
 
 // Clear uploaded file data
@@ -2172,37 +3083,27 @@ async function clearUploadedData() {
     log('Error clearing saved features: ' + e);
   }
   
-  const status = document.getElementById('qhni-upload-status');
-  if (status) {
-    if (urlFeatures.length > 0) {
-      // URL data still present, update status to reflect that
-      status.textContent = `✅ Restored ${urlFeatures.length} Metric House features`;
-      status.style.color = '#4CAF50';
-      status.style.borderLeftColor = '#4CAF50';
-    } else {
-      status.textContent = 'No file loaded';
-      status.style.color = 'inherit';
-      status.style.borderLeftColor = '#ddd';
-    }
+  if (urlFeatures.length > 0) {
+    setUploadStatus(`✅ Restored ${urlFeatures.length} Metric House features`, 'ok');
+  } else {
+    setUploadStatus('No file loaded', 'idle');
   }
 
-  updateLayer();
+  await updateLayer();
   WazeToastr.Alerts.info('Cleared', 'Uploaded file data cleared');
 }
 
-function init() {
+async function init() {
   // Clean up any previous initialization
-  cleanup.all();
+  await cleanup.all();
   
   // Initialize coordinate transformations
   setupProjectionsAndTransforms();
   
-  Messages.init();
+  await Messages.init();
 
   // Add file upload UI
-  createFileUploadUI();
-
-  previousCenterLocation = Object.values(wmeSDK.Map.getMapCenter());
+  await createFileUploadUI();
 
   // Fix OpenLayers bug where the title tag isn't included in square polygons
   let svgRootContainer = document.querySelector("#WazeMap svg[id*='RootContainer']");
@@ -2224,13 +3125,11 @@ function init() {
     });
     cleanup.addObserver(svgObserver);
   }
-  wmeSDK.Map.addLayer({
+  await wmeSDK.Map.addLayer({
     layerName: LAYER_NAME,
     styleContext: {
       fillColor: ({ feature }) => feature.properties && feature.properties.street && !streetNames.has(feature.properties.street.toLowerCase()) ? '#bb3333' : (feature.properties.street && selectedStreetNames.includes(feature.properties.street.toLowerCase()) ? '#99ee99' : '#fb9c4f'),
       radius: ({ feature }) => feature.properties && feature.properties.number ? Math.max(8 + feature.properties.number.length * 2, 10) : 10,
-      //radius: ({ feature }) => feature.properties && feature.properties.number ? Math.max(2 + feature.properties.number.length * 5, 12) : 12,
-      //radius: ({ feature }) => feature.properties && feature.properties.number ? Math.max(6 + feature.properties.number.length * 3, 10) : 10,
       opacity: ({ feature }) => isHouseNumberAlreadyAdded(feature) ? 0.3 : 1,
       cursor: ({ feature }) => isHouseNumberAlreadyAdded(feature) ? '' : 'pointer',
       title: ({ feature }) => {
@@ -2265,6 +3164,17 @@ function init() {
         if (feature.properties.streetOriginal) {
           titleText += '\n' + feature.properties.streetOriginal;
         }
+
+        // Indicate if already added as HN or RPP, or preview Auto target
+        if (hasNumberInMap(streetNumbers, feature)) {
+          titleText += '\n(Added: HN)';
+        } else if (isRppDuplicateCheckEnabled() && hasNumberInMap(rppNumbers, feature)) {
+          titleText += '\n(Added: RPP)';
+        } else if (getAddMode() === 'auto') {
+          titleText += detectFeatureAddType(feature.properties.number) === 'rpp'
+            ? '\n(Auto → RPP)'
+            : '\n(Auto → HN)';
+        }
         
         return titleText;
       },
@@ -2272,6 +3182,28 @@ function init() {
     },
     styleRules: [
       {
+        // Already-added HN/RPP circles are click-through so underlying RPPs can be selected
+        predicate: (properties) => isHouseNumberAlreadyAdded({ properties }),
+        style: {
+          fillColor: '${fillColor}',
+          fillOpacity: '${opacity}',
+          fontColor: '#111111',
+          fontOpacity: '${opacity}',
+          fontWeight: 'bold',
+          fontSize: '12px',
+          strokeColor: '#ffffff',
+          strokeOpacity: '${opacity}',
+          strokeWidth: 2,
+          pointRadius: '${radius}',
+          graphicName: 'circle',
+          label: '${number}',
+          cursor: '${cursor}',
+          title: '${title}',
+          pointerEvents: 'none'
+        }
+      },
+      {
+        predicate: () => true,
         style: {
           fillColor: '${fillColor}',
           fillOpacity: '${opacity}',
@@ -2286,77 +3218,131 @@ function init() {
           graphicName: 'circle', // changed from square to circle for better aesthetics, can be adjusted back if needed
           label: '${number}',
           cursor: '${cursor}',
-          title: '${title}'
+          title: '${title}',
+          pointerEvents: 'visiblePainted'
         }
       }
     ]
   });
-  wmeSDK.Map.setLayerVisibility({ layerName: LAYER_NAME, visibility: false });
+  await wmeSDK.Map.setLayerVisibility({ layerName: LAYER_NAME, visibility: false });
+  await ensureLayerBelowVenues();
+  await wmeSDK.LayerSwitcher.addLayerCheckbox({
+    name: LAYER_NAME,
+    isChecked: layerEnabled
+  });
   wmeSDK.Events.trackLayerEvents({ layerName: LAYER_NAME });
 
   wmeSDK.Events.trackLayerEvents({ "layerName": "house_numbers" });
+
+  // Sync notice when user toggles WME's Residential Places sub-layer checkbox
+  const residentialCheckbox = document.getElementById('layer-switcher-item_residential_places');
+  if (residentialCheckbox) {
+    const onResidentialToggle = async () => {
+      await updatePlacesLayerNotice();
+      await rebuildRppNumbers();
+      await updateLayer();
+    };
+    residentialCheckbox.addEventListener('change', onResidentialToggle);
+    cleanup.addEvent(() => residentialCheckbox.removeEventListener('change', onResidentialToggle));
+  }
   
   // Register event listeners and store cleanup functions
-  let mapMoveEndHandler = () => {
-    updateLayer();
-    let currentLocation = Object.values(wmeSDK.Map.getMapCenter());
-    // Check for any data removal when we're a good distance away
-    if (turf.distance(currentLocation, previousCenterLocation) > 1) {
-      previousCenterLocation = currentLocation;
-      Repository.cull();
-    }
-  };
-  
+  cleanup.addEvent(
+    wmeSDK.Events.on({
+      eventName: "wme-layer-checkbox-toggled",
+      eventHandler: async ({ checked, name }) => {
+        if (name !== LAYER_NAME) return;
+        layerEnabled = checked;
+        localStorage.setItem('qhni-layer-enabled', String(checked));
+        await updateLayer();
+      }
+    })
+  );
+
   cleanup.addEvent(
     wmeSDK.Events.on({
       eventName: "wme-layer-visibility-changed",
-      eventHandler: updateLayer
+      eventHandler: async () => {
+        await ensureLayerBelowVenues();
+        await updatePlacesLayerNotice();
+        await rebuildRppNumbers();
+        await updateLayer();
+      }
     })
   );
   
   cleanup.addEvent(
     wmeSDK.Events.on({
       eventName: "wme-map-move-end",
-      eventHandler: mapMoveEndHandler
+      eventHandler: async () => {
+        await rebuildRppNumbers();
+        await updateLayer();
+      }
     })
   );
 
-  let layerFeatureClickHandler = (clickEvent) => {
+  let layerFeatureClickHandler = async (clickEvent) => {
     let feature = Repository.getFeatureById(clickEvent.featureId);
-    if (isHouseNumberAlreadyAdded(feature)) {
+    if (!feature || isHouseNumberAlreadyAdded(feature)) {
       return;
     }
+
+    // Capture current add mode decision at click time (before any async prompt)
+    const createAsRpp = shouldAddAsRpp(feature);
     
     // Function to add house number to a segment
-    const addHouseNumber = (segment, feature) => {
-      wmeSDK.Editing.setSelection({
+    const addHouseNumber = async (segment, feature) => {
+      await wmeSDK.Editing.setSelection({
         selection: {
           ids: [ segment.id ],
           objectType: "segment"
         }
       });
       // Store house number
-      wmeSDK.DataModel.HouseNumbers.addHouseNumber({
+      await wmeSDK.DataModel.HouseNumbers.addHouseNumber({
         number: feature.properties.number,
         point: feature.geometry,
         segmentId: segment.id
       });
       // Add to streetNumbers
-      let nameMatches = feature.properties.street ? wmeSDK.DataModel.Streets.getAll().filter(street => street.name.toLowerCase() == feature.properties.street.toLowerCase()).length > 0 : false;
-      if (nameMatches) {
+      if (feature.properties.street) {
         const normalizedStreet = normalizeNepalStreetName(feature.properties.street).toLowerCase();
-        if (!streetNumbers.has(normalizedStreet)) {
-          streetNumbers.set(normalizedStreet, new Set());
+        const allStreets = await wmeSDK.DataModel.Streets.getAll();
+        const nameMatches = allStreets.some(street => normalizeNepalStreetName(street.name).toLowerCase() === normalizedStreet);
+        if (nameMatches) {
+          if (!streetNumbers.has(normalizedStreet)) {
+            streetNumbers.set(normalizedStreet, new Set());
+          }
+          streetNumbers.get(normalizedStreet).add(simplifyNumber(feature.properties.number));
         }
-        streetNumbers.get(normalizedStreet).add(simplifyNumber(feature.properties.number));
       }
-      wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
+      await wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
+      await applyClickThroughToAddedFeatures([feature]);
     };
+
+    // Function to add a Residential Point Place (RPP)
+    const addRPP = async (segment, feature) => {
+      try {
+        await createRppForFeature(segment, feature, true);
+        if (isHideAddedRppEnabled()) {
+          await wmeSDK.Map.removeFeatureFromLayer({ layerName: LAYER_NAME, featureId: feature.id });
+        } else {
+          await wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
+          await applyClickThroughToAddedFeatures([feature]);
+        }
+      } catch (error) {
+        log('Error creating RPP: ' + error);
+        WazeToastr.Alerts.error('RPP Error', `Failed to create RPP: ${error.message || error}`);
+      }
+    };
+
+    const addFeatureToSegment = (segment, feature) =>
+      createAsRpp ? addRPP(segment, feature) : addHouseNumber(segment, feature);
     
     // Try to find nearest segment with name match to latch to
-    let nearestSegment = findNearestSegment(feature, true);
+    let nearestSegment = await findNearestSegment(feature, true);
     if (!nearestSegment) {
-      nearestSegment = findNearestSegment(feature, false);
+      nearestSegment = await findNearestSegment(feature, false);
       
       // Check if we found any segment at all
       if (!nearestSegment) {
@@ -2366,7 +3352,9 @@ function init() {
       }
       
       // Try to get the street name
-      let nearestStreetName = wmeSDK.DataModel.Streets.getById({ streetId: nearestSegment.primaryStreetId })?.name || null;
+      let nearestStreetName = nearestSegment.primaryStreetId
+        ? (await wmeSDK.DataModel.Streets.getById({ streetId: nearestSegment.primaryStreetId }))?.name || null
+        : null;
       
       // Check if the nearest segment has a street name assigned
       if (!nearestStreetName || nearestStreetName.trim() === '') {
@@ -2375,7 +3363,7 @@ function init() {
           `Cannot add house number - the nearest segment has no street name assigned. Please add a street name to the segment first, then try again.`
         );
         // Select the segment so user can add a name to it
-        wmeSDK.Editing.setSelection({
+        await wmeSDK.Editing.setSelection({
           selection: {
             ids: [ nearestSegment.id ],
             objectType: "segment"
@@ -2387,28 +3375,29 @@ function init() {
       // If no street name was provided during import (street attribute not selected),
       // directly add to nearest segment without confirmation
       if (!feature.properties.street || feature.properties.street.trim() === '') {
-        addHouseNumber(nearestSegment, feature);
+        await addFeatureToSegment(nearestSegment, feature);
         return;
       }
       
       // Check if this street pair is already cached from a previous decision
       if (isCachedStreetPair(feature.properties.street, nearestStreetName)) {
         log(`Using cached decision for "${feature.properties.street}" -> "${nearestStreetName}"`);
-        addHouseNumber(nearestSegment, feature);
+        await addFeatureToSegment(nearestSegment, feature);
         return;
       }
       
       // Show prompt dialog when street name was provided but doesn't match
-      log(`[PROMPT] Showing prompt for street mismatch:`);
+      const targetKind = createAsRpp ? 'RPP' : 'house number';
+      log(`[PROMPT] Showing prompt for street mismatch (${targetKind}):`);
       log(`[PROMPT]   - Feature street: "${feature.properties.street}"`);
       log(`[PROMPT]   - Nearest segment street: "${nearestStreetName}"`);
       log(`[PROMPT]   - House number: "${feature.properties.number}"`);
       
       WazeToastr.Alerts.prompt(
         scriptName,
-        `Street name "${feature.properties.street}" could not be found. Do you want to add this number to "${nearestStreetName}"?\n\nEnter the number of minutes to remember this choice (0 = don't remember):`,
+        `Street name "${feature.properties.street}" could not be found. Do you want to add this ${targetKind} to "${nearestStreetName}"?\n\nEnter the number of minutes to remember this choice (0 = don't remember):`,
         '0',
-        function(inputValue) {
+        async function(inputValue) {
           try {
             log(`[PROMPT] OK callback executed`);
             log(`[PROMPT] Input value received: "${inputValue}" (type: ${typeof inputValue})`);
@@ -2429,9 +3418,9 @@ function init() {
                 log(`[PROMPT] Duration is 0 - not caching street pair`);
               }
               
-              log(`[PROMPT] Adding house number "${feature.properties.number}" to segment ${nearestSegment.id}`);
-              addHouseNumber(nearestSegment, feature);
-              log(`[PROMPT] House number added successfully`);
+              log(`[PROMPT] Adding ${targetKind} "${feature.properties.number}" to segment ${nearestSegment.id}`);
+              await addFeatureToSegment(nearestSegment, feature);
+              log(`[PROMPT] ${targetKind} added successfully`);
             } else {
               log(`[PROMPT] Duration validation FAILED: isNaN=${isNaN(duration)}, value=${duration}`);
               WazeToastr.Alerts.warning(scriptName, 'Invalid input. Please enter a valid number of minutes.');
@@ -2442,7 +3431,7 @@ function init() {
           }
         },
         function() {
-          log(`[PROMPT] Cancel clicked - User cancelled house number addition`);
+          log(`[PROMPT] Cancel clicked - User cancelled ${targetKind} addition`);
         },
         'text'  // Use 'text' input type for reliability and full control
       );
@@ -2451,7 +3440,7 @@ function init() {
     }
     
     // Direct match found, add immediately
-    addHouseNumber(nearestSegment, feature);
+    await addFeatureToSegment(nearestSegment, feature);
   };
   
   cleanup.addEvent(
@@ -2460,25 +3449,24 @@ function init() {
       eventHandler: layerFeatureClickHandler
     })
   );
-  /* TODO: report that houseNumberId is pretty much useless as there is no way to retrieve a house number somewhere
-  wmeSDK.Events.on({
-    eventName: "wme-house-number-added",
-    eventHandler: (addEvent) => {}
-  });
-  wmeSDK.Events.on({
-    eventName: "wme-house-number-deleted",
-    eventHandler: (deleteEvent) => {}
-  });*/
-  let selectionChangedHandler = () => {
-    let segmentSelection = wmeSDK.Editing.getSelection();
+
+  let selectionChangedHandler = async () => {
+    let segmentSelection = await wmeSDK.Editing.getSelection();
     if (!segmentSelection || segmentSelection.objectType != 'segment' || segmentSelection.ids.length == 0) {
       selectedStreetNames = [];
     } else {
-      let streetIds = [];
-      segmentSelection.ids.map((segmentId) => wmeSDK.DataModel.Segments.getById({ segmentId: segmentId })).filter(x => x).forEach((segment) => streetIds.push(segment.primaryStreetId, ...segment.alternateStreetIds));
-      selectedStreetNames = streetIds.filter(x => x).map((streetId) => wmeSDK.DataModel.Streets.getById({ streetId: streetId })?.name?.toLowerCase()).filter(x => x);
+      const segments = (await Promise.all(
+        segmentSelection.ids.map(segmentId => wmeSDK.DataModel.Segments.getById({ segmentId }))
+      )).filter(Boolean);
+      const streetIds = segments.flatMap(segment => [segment.primaryStreetId, ...(segment.alternateStreetIds || [])]).filter(Boolean);
+      const streets = await Promise.all(
+        streetIds.map(streetId => wmeSDK.DataModel.Streets.getById({ streetId }))
+      );
+      selectedStreetNames = streets
+        .map(street => street?.name ? normalizeNepalStreetName(street.name).toLowerCase() : null)
+        .filter(Boolean);
     }
-    updateLayer();
+    await updateLayer();
   };
   
   cleanup.addEvent(
@@ -2488,39 +3476,48 @@ function init() {
     })
   );
   
-  // House number tracking
+  // House number & RPP tracking
   wmeSDK.Events.trackDataModelEvents({ dataModelName: "segmentHouseNumbers" });
   wmeSDK.Events.trackDataModelEvents({ dataModelName: "streets" });
+  wmeSDK.Events.trackDataModelEvents({ dataModelName: "venues" });
   
-  let dataModelObjectsAddedHandler = (eventData) => {
+  let dataModelObjectsAddedHandler = async (eventData) => {
     if (eventData.dataModelName == "segmentHouseNumbers") {
-      eventData.objectIds.forEach(segmentHouseNumber => {
-        // Ignore IDs received when adding a house number
-        if (Number.isInteger(segmentHouseNumber)) {
-          return;
-        }
+      const stringIds = eventData.objectIds.filter(id => !Number.isInteger(id));
+      await Promise.all(stringIds.map(async segmentHouseNumber => {
         let segmentId = segmentHouseNumber.substring(0, segmentHouseNumber.indexOf("/"));
         let houseNumber = segmentHouseNumber.substring(segmentId.length + 1);
-        let segment = wmeSDK.DataModel.Segments.getById({ segmentId: Number(segmentId) });
+        let segment = await wmeSDK.DataModel.Segments.getById({ segmentId: Number(segmentId) });
         if (!segment) {
           log("Housenumber " + segmentHouseNumber + " could not be matched to segment via the API. Weird, but no blocker");
           return;
         }
-        [ segment.primaryStreetId, ... segment.alternateStreetIds ].map(streetId => wmeSDK.DataModel.Streets.getById({ streetId: streetId })?.name).forEach(streetName => {
-          if (streetName == null) {
+        const streetIds = [segment.primaryStreetId, ...(segment.alternateStreetIds || [])].filter(Boolean);
+        const streets = await Promise.all(streetIds.map(streetId => wmeSDK.DataModel.Streets.getById({ streetId })));
+        streets.forEach(street => {
+          if (!street?.name) {
             return;
           }
-          const normalizedStreet = normalizeNepalStreetName(streetName).toLowerCase();
+          const normalizedStreet = normalizeNepalStreetName(street.name).toLowerCase();
           if (!streetNumbers.has(normalizedStreet)) {
             streetNumbers.set(normalizedStreet, new Set());
           }
           streetNumbers.get(normalizedStreet).add(simplifyNumber(houseNumber));
         });
-      });
+      }));
     } else if (eventData.dataModelName == "streets") {
-      eventData.objectIds.map(streetId => wmeSDK.DataModel.Streets.getById({ streetId: streetId })).filter(x => x).forEach(street => streetNames.add(street.name.toLowerCase()));
+      const streets = (await Promise.all(
+        eventData.objectIds.map(streetId => wmeSDK.DataModel.Streets.getById({ streetId }))
+      )).filter(Boolean);
+      streets.forEach(street => {
+        if (street.name) {
+          streetNames.add(normalizeNepalStreetName(street.name).toLowerCase());
+        }
+      });
+    } else if (eventData.dataModelName == "venues") {
+      await rebuildRppNumbers();
     }
-    wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
+    await wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
   };
   
   cleanup.addEvent(
@@ -2530,25 +3527,24 @@ function init() {
     })
   );
   
-  let dataModelObjectsRemovedHandler = (eventData) => {
+  let dataModelObjectsRemovedHandler = async (eventData) => {
     if (eventData.dataModelName == "segmentHouseNumbers") {
-      eventData.objectIds.forEach(segmentHouseNumber => {
-        // Ignore IDs received when removing a house number
-        if (Number.isInteger(segmentHouseNumber)) {
-          return;
-        }
+      const stringIds = eventData.objectIds.filter(id => !Number.isInteger(id));
+      await Promise.all(stringIds.map(async segmentHouseNumber => {
         let segmentId = segmentHouseNumber.substring(0, segmentHouseNumber.indexOf("/"));
         let houseNumber = simplifyNumber(segmentHouseNumber.substring(segmentId.length + 1));
-        let segment = wmeSDK.DataModel.Segments.getById({ segmentId: Number(segmentId) });
+        let segment = await wmeSDK.DataModel.Segments.getById({ segmentId: Number(segmentId) });
         if (!segment) {
           log("Housenumber " + segmentHouseNumber + " could not be matched to segment via the API. Weird, but no blocker");
           return;
         }
-        [ segment.primaryStreetId, ... segment.alternateStreetIds ].map(streetId => wmeSDK.DataModel.Streets.getById({ streetId: streetId })?.name).forEach(streetName => {
-          if (streetName == null) {
+        const streetIds = [segment.primaryStreetId, ...(segment.alternateStreetIds || [])].filter(Boolean);
+        const streets = await Promise.all(streetIds.map(streetId => wmeSDK.DataModel.Streets.getById({ streetId })));
+        streets.forEach(street => {
+          if (!street?.name) {
             return;
           }
-          const normalizedStreet = normalizeNepalStreetName(streetName).toLowerCase();
+          const normalizedStreet = normalizeNepalStreetName(street.name).toLowerCase();
           if (!streetNumbers.has(normalizedStreet)) {
             return;
           }
@@ -2557,9 +3553,19 @@ function init() {
             streetNumbers.delete(normalizedStreet);
           }
         });
-      });
+      }));
     } else if (eventData.dataModelName == "streets") {
-      eventData.objectIds.map(streetId => wmeSDK.DataModel.Streets.getById({ streetId: streetId })).filter(x => x).forEach(street => streetNames.delete(street.name.toLowerCase()));
+      const streets = (await Promise.all(
+        eventData.objectIds.map(streetId => wmeSDK.DataModel.Streets.getById({ streetId }))
+      )).filter(Boolean);
+      streets.forEach(street => {
+        if (street.name) {
+          streetNames.delete(normalizeNepalStreetName(street.name).toLowerCase());
+        }
+      });
+    } else if (eventData.dataModelName == "venues") {
+      await rebuildRppNumbers();
+      await wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
     }
   };
   
@@ -2569,62 +3575,115 @@ function init() {
       eventHandler: dataModelObjectsRemovedHandler
     })
   );
+
+  cleanup.addEvent(
+    wmeSDK.Events.on({
+      eventName: "wme-data-model-objects-changed",
+      eventHandler: async (eventData) => {
+        if (eventData.dataModelName === "venues") {
+          await rebuildRppNumbers();
+          await wmeSDK.Map.redrawLayer({ layerName: LAYER_NAME });
+        }
+      }
+    })
+  );
   
-  //***************using W.model for rebuilding streetNumbers ***************/
-  // Rebuilds streetNumbers from the W model (source of truth, always reflects undo/redo state)
-  function rebuildStreetNumbers() {
-    const W = (unsafeWindow || window).W;
-    if (!W || !W.model || !W.model.segmentHouseNumbers) {
-      log('rebuildStreetNumbers: W model not available');
-      return;
-    }
-    streetNumbers.clear();
-    W.model.segmentHouseNumbers.getObjectArray().forEach(hn => {
-      const number = hn.getAttribute('number');
-      if (!number) return;
-      const segmentId = hn.getSegmentId ? hn.getSegmentId() : null;
-      if (!segmentId) return;
-      const segment = W.model.segments.getObjectById(segmentId);
-      if (!segment) return;
-      const primaryStreetId = segment.getAttribute('primaryStreetID');
-      const altStreetIds = segment.getAttribute('streetIDs') || [];
-      [primaryStreetId, ...altStreetIds].filter(id => id).forEach(streetId => {
-        const street = W.model.streets.getObjectById(streetId);
-        if (!street) return;
-        const streetName = normalizeNepalStreetName(street.getAttribute('name')).toLowerCase();
-        if (!streetName) return;
-        if (!streetNumbers.has(streetName)) streetNumbers.set(streetName, new Set());
-        streetNumbers.get(streetName).add(simplifyNumber(number));
+  // Rebuilds streetNumbers and streetNames via WME SDK fetchHouseNumbers (no legacy W.model usage)
+  async function rebuildStreetNumbers() {
+    try {
+      const [currentExtent, allSegments, allStreets] = await Promise.all([
+        wmeSDK.Map.getMapExtent(),
+        wmeSDK.DataModel.Segments.getAll(),
+        wmeSDK.DataModel.Streets.getAll()
+      ]);
+
+      const streetMap = new Map();
+      streetNames.clear();
+      allStreets.forEach(street => {
+        if (street?.name) {
+          const normalized = normalizeNepalStreetName(street.name).toLowerCase();
+          streetMap.set(street.id, normalized);
+          streetNames.add(normalized);
+        }
       });
-    });
-    log(`rebuildStreetNumbers: rebuilt with ${streetNumbers.size} streets`);
+
+      const extentPoly = turf.bboxPolygon(currentExtent);
+      const viewportSegments = allSegments.filter(segment => {
+        if (!segment?.geometry) return false;
+        try {
+          return turf.booleanIntersects(segment.geometry, extentPoly);
+        } catch (e) {
+          return false;
+        }
+      });
+
+      const segmentMap = new Map(viewportSegments.map(seg => [seg.id, seg]));
+      const segmentIds = viewportSegments.map(seg => seg.id);
+
+      streetNumbers.clear();
+      if (segmentIds.length === 0) {
+        log('rebuildStreetNumbers: no segments in viewport');
+        return;
+      }
+
+      const houseNumbers = await wmeSDK.DataModel.HouseNumbers.fetchHouseNumbers({ segmentIds });
+      houseNumbers.forEach(hn => {
+        if (!hn?.number) return;
+        const segment = segmentMap.get(hn.segmentId);
+        if (!segment) return;
+        const streetIds = [segment.primaryStreetId, ...(segment.alternateStreetIds || [])].filter(Boolean);
+        streetIds.forEach(streetId => {
+          const streetName = streetMap.get(streetId);
+          if (!streetName) return;
+          if (!streetNumbers.has(streetName)) streetNumbers.set(streetName, new Set());
+          streetNumbers.get(streetName).add(simplifyNumber(hn.number));
+        });
+      });
+      log(`rebuildStreetNumbers: rebuilt with ${streetNumbers.size} streets from ${houseNumbers.length} house numbers`);
+    } catch (error) {
+      log('rebuildStreetNumbers error: ' + error);
+    }
   }
 
   // Refreshes visible layer features to force opacity re-evaluation from current streetNumbers
-  function refreshLayerFeatures() {
-    const currentExtent = wmeSDK.Map.getMapExtent();
+  async function refreshLayerFeatures() {
+    const currentExtent = await wmeSDK.Map.getMapExtent();
     const directory = Repository.getDirectory();
     // Directory already contains offset-applied coordinates (updated by updateLayer),
     // so do NOT apply offset again here to avoid double-offsetting.
     const visibleFeatures = Array.from(directory.values()).filter(feature => {
       const [lon, lat] = feature.geometry.coordinates;
-      return lon >= currentExtent[0] && lon <= currentExtent[2] &&
-             lat >= currentExtent[1] && lat <= currentExtent[3];
+      const inBounds = lon >= currentExtent[0] && lon <= currentExtent[2] &&
+                       lat >= currentExtent[1] && lat <= currentExtent[3];
+      return inBounds && !isFeatureHiddenByRppSetting(feature);
     });
-    wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
+    await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: LAYER_NAME });
     if (visibleFeatures.length > 0) {
-      wmeSDK.Map.addFeaturesToLayer({ layerName: LAYER_NAME, features: visibleFeatures });
+      await wmeSDK.Map.addFeaturesToLayer({ layerName: LAYER_NAME, features: visibleFeatures });
+      await applyClickThroughToAddedFeatures(visibleFeatures);
     }
   }
+
+  // Resync when an existing house number's value is edited
+  cleanup.addEvent(
+    wmeSDK.Events.on({
+      eventName: "wme-house-number-updated",
+      eventHandler: async () => {
+        log('wme-house-number-updated event - rebuilding streetNumbers via SDK and refreshing layer');
+        await rebuildStreetNumbers();
+        await refreshLayerFeatures();
+      }
+    })
+  );
 
   // Add undo/redo event listener to refresh layer when actions are undone
   cleanup.addEvent(
     wmeSDK.Events.on({
       eventName: "wme-after-undo",
-      eventHandler: () => {
-        log('wme-after-undo event - rebuilding streetNumbers from W model and refreshing layer');
-        rebuildStreetNumbers();
-        refreshLayerFeatures();
+      eventHandler: async () => {
+        log('wme-after-undo event - rebuilding streetNumbers & rppNumbers via SDK and refreshing layer');
+        await Promise.all([rebuildStreetNumbers(), rebuildRppNumbers()]);
+        await refreshLayerFeatures();
       }
     })
   );
@@ -2632,78 +3691,106 @@ function init() {
   cleanup.addEvent(
     wmeSDK.Events.on({
       eventName: "wme-after-redo-clear",
-      eventHandler: () => {
-        log('wme-after-redo-clear event - rebuilding streetNumbers from W model and refreshing layer');
-        rebuildStreetNumbers();
-        refreshLayerFeatures();
+      eventHandler: async () => {
+        log('wme-after-redo-clear event - rebuilding streetNumbers & rppNumbers via SDK and refreshing layer');
+        await Promise.all([rebuildStreetNumbers(), rebuildRppNumbers()]);
+        await refreshLayerFeatures();
       }
     })
   );
 
-  // After save, IDs change from temp to permanent which can desync streetNumbers
+  // After save, IDs change from temp to permanent which can desync streetNumbers / rppNumbers
   cleanup.addEvent(
     wmeSDK.Events.on({
       eventName: "wme-data-model-objects-saved",
-      eventHandler: (eventData) => {
+      eventHandler: async (eventData) => {
         if (eventData.dataModelName === "segmentHouseNumbers") {
-          log('segmentHouseNumbers saved - rebuilding streetNumbers from W model');
-          rebuildStreetNumbers();
-          refreshLayerFeatures();
+          log('segmentHouseNumbers saved - rebuilding streetNumbers via SDK');
+          await rebuildStreetNumbers();
+          await refreshLayerFeatures();
+        } else if (eventData.dataModelName === "venues") {
+          log('venues saved - rebuilding rppNumbers via SDK');
+          await rebuildRppNumbers();
+          await refreshLayerFeatures();
         }
       }
     })
   );
-  //***************end W.model usage***************/
-  updateLayer();
+
+  // Register autocomplete shortcut once (defaults to null so user can assign it in WME Settings)
+  await Shortcut.activate();
+
+  // Populate initial streetNames & RPP index and update Places layer notice
+  const initialStreets = await wmeSDK.DataModel.Streets.getAll();
+  initialStreets.forEach(street => {
+    if (street?.name) {
+      streetNames.add(normalizeNepalStreetName(street.name).toLowerCase());
+    }
+  });
+  await updatePlacesLayerNotice();
+  await rebuildRppNumbers();
+
+  await updateLayer();
 }
 
-function updateLayer() {
-  const houseNumbersVisible = wmeSDK.Map.isLayerVisible({ layerName: "house_numbers"});
-  const zoomLevel = wmeSDK.Map.getZoomLevel();
-  const quickHNVisible = wmeSDK.Map.isLayerVisible({ layerName: LAYER_NAME});
+let updateLayerSeq = 0;
+
+async function updateLayer() {
+  const seq = ++updateLayerSeq;
+  const [houseNumbersVisible, zoomLevel, quickHNVisible] = await Promise.all([
+    wmeSDK.Map.isLayerVisible({ layerName: "house_numbers" }),
+    wmeSDK.Map.getZoomLevel(),
+    wmeSDK.Map.isLayerVisible({ layerName: LAYER_NAME })
+  ]);
+  if (seq !== updateLayerSeq) return;
   
   if (debug) {
     log(`updateLayer called: zoom=${zoomLevel}, houseNumbers=${houseNumbersVisible}, quickHN=${quickHNVisible}, uploadedFeatures=${uploadedFileFeatures.length}`);
   }
   
-  if (!houseNumbersVisible || zoomLevel < 19) {
-    wmeSDK.Map.setLayerVisibility({ layerName: LAYER_NAME, visibility: false });
+  if (!layerEnabled || !houseNumbersVisible || zoomLevel < 19) {
+    if (quickHNVisible) {
+      await wmeSDK.Map.setLayerVisibility({ layerName: LAYER_NAME, visibility: false });
+    }
     return;
-  } else if (houseNumbersVisible && zoomLevel >= 19) {
+  } else if (layerEnabled && houseNumbersVisible && zoomLevel >= 19) {
     if (!quickHNVisible) {
-      wmeSDK.Map.setLayerVisibility({ layerName: LAYER_NAME, visibility: true });
+      await wmeSDK.Map.setLayerVisibility({ layerName: LAYER_NAME, visibility: true });
     }
   }
   
   Messages.show('loading');
-  
-  // Calculate expanded extent to account for offset when fetching data
-  const currentExtent = wmeSDK.Map.getMapExtent();
-  let expandedExtent = currentExtent;
-  
-  if (hnLayerOffset.x !== 0 || hnLayerOffset.y !== 0) {
-    // Expand the extent to cover the offset area
-    // Convert offset from meters to degrees (approximate)
-    const metersPerDegree = 111320; // at equator
-    const offsetLonDegrees = Math.abs(hnLayerOffset.x) / metersPerDegree;
-    const offsetLatDegrees = Math.abs(hnLayerOffset.y) / metersPerDegree;
+  try {
+    // Calculate expanded extent to account for offset when fetching data
+    const currentExtent = await wmeSDK.Map.getMapExtent();
+    if (seq !== updateLayerSeq) return;
+    let expandedExtent = currentExtent;
     
-    expandedExtent = [
-      currentExtent[0] - offsetLonDegrees,
-      currentExtent[1] - offsetLatDegrees,
-      currentExtent[2] + offsetLonDegrees,
-      currentExtent[3] + offsetLatDegrees
-    ];
-    
-    if (debug) {
-      log(`Offset detected: X=${hnLayerOffset.x}m, Y=${hnLayerOffset.y}m`);
-      log(`Expanded extent for data fetch to include offset areas`);
+    if (hnLayerOffset.x !== 0 || hnLayerOffset.y !== 0) {
+      // Expand the extent to cover the offset area
+      // Convert offset from meters to degrees (approximate)
+      const metersPerDegree = 111320; // at equator
+      const offsetLonDegrees = Math.abs(hnLayerOffset.x) / metersPerDegree;
+      const offsetLatDegrees = Math.abs(hnLayerOffset.y) / metersPerDegree;
+      
+      expandedExtent = [
+        currentExtent[0] - offsetLonDegrees,
+        currentExtent[1] - offsetLatDegrees,
+        currentExtent[2] + offsetLonDegrees,
+        currentExtent[3] + offsetLatDegrees
+      ];
+      
+      if (debug) {
+        log(`Offset detected: X=${hnLayerOffset.x}m, Y=${hnLayerOffset.y}m`);
+        log(`Expanded extent for data fetch to include offset areas`);
+      }
     }
-  }
-  
-  Repository.getExtentData(expandedExtent).then((features) => {
+    
+    const features = await Repository.getExtentData(expandedExtent);
+    if (seq !== updateLayerSeq) return;
+
     // Always clear the layer first
-    wmeSDK.Map.removeAllFeaturesFromLayer({
+    await wmeSDK.Map.removeAllFeaturesFromLayer({
       layerName: LAYER_NAME
     });
     
@@ -2718,20 +3805,22 @@ function updateLayer() {
     });
     
     // Filter to only show features within the current (non-expanded) extent after applying offset
+    // and exclude already-added RPPs when "Hide already-added RPP circles" is enabled
     const visibleFeatures = offsetFeatures.filter(feature => {
       const [lon, lat] = feature.geometry.coordinates;
-      return lon >= currentExtent[0] && lon <= currentExtent[2] && 
-             lat >= currentExtent[1] && lat <= currentExtent[3];
+      const inBounds = lon >= currentExtent[0] && lon <= currentExtent[2] && 
+                       lat >= currentExtent[1] && lat <= currentExtent[3];
+      return inBounds && !isFeatureHiddenByRppSetting(feature);
     });
     
     // Then add new features if any exist
     if (visibleFeatures && visibleFeatures.length > 0) {
-      wmeSDK.Map.addFeaturesToLayer({
+      await wmeSDK.Map.addFeaturesToLayer({
         layerName: LAYER_NAME,
         features: visibleFeatures
       });
+      await applyClickThroughToAddedFeatures(visibleFeatures);
     }
-    Messages.hide('loading');
     Messages.hide('autocomplete');
     // Pre-fill autocompleteFeatures
     if (selectedStreetNames.length > 0) {
@@ -2742,73 +3831,92 @@ function updateLayer() {
         turf.booleanContains(turf.bboxPolygon(currentExtent), feature)
       );
       if (autocompleteFeatures.length > 0) {
+        const displayKey = await Shortcut.getDisplayKey();
+        const shortcutHint = displayKey
+          ? `Autofill with ${displayKey}`
+          : 'Assign a shortcut in WME Settings to autofill';
         let params = new Map([
           ['.qhni-number', autocompleteFeatures.length],
-          ['.qhni-unit', autocompleteFeatures.length > 1 ? 'numbers' : 'number']
+          ['.qhni-unit', autocompleteFeatures.length > 1 ? 'numbers' : 'number'],
+          ['.qhni-shortcut', shortcutHint]
         ]);
         Messages.show('autocomplete', params);
-        Shortcut.activate();
-      } else {
-        Shortcut.deactivate();
       }
     } else {
       autocompleteFeatures = [];
-      Shortcut.deactivate();
     }
-  }).catch(error => {
-    log('Error in getExtentData: ' + error);
-    Messages.hide('loading');
-  });
+  } catch (error) {
+    log('Error in updateLayer: ' + error);
+  } finally {
+    if (seq === updateLayerSeq) {
+      Messages.hide('loading');
+    }
+  }
 }
 
-function findNearestSegment(feature, matchName) {
+async function findNearestSegment(feature, matchName) {
   let streetIds = [];
   if (feature.properties.street) {
     const normalizedFeatureStreet = normalizeNepalStreetName(feature.properties.street).toLowerCase();
-    streetIds = wmeSDK.DataModel.Streets.getAll().filter(street => {
+    const allStreets = await wmeSDK.DataModel.Streets.getAll();
+    streetIds = allStreets.filter(street => {
       const normalizedSegmentStreet = normalizeNepalStreetName(street.name).toLowerCase();
       return normalizedSegmentStreet === normalizedFeatureStreet;
     }).map(street => street.id);
   }
   if (!matchName || streetIds.length > 0) {
-    let nearestSegment = wmeSDK.DataModel.Segments.getAll()
-      .filter(segment => !matchName || streetIds.includes(segment.primaryStreetId) || streetIds.filter(streetId => segment.alternateStreetIds?.includes(streetId)).length > 0)
+    const allSegments = await wmeSDK.DataModel.Segments.getAll();
+    const best = allSegments
+      .filter(segment => !matchName || streetIds.includes(segment.primaryStreetId) || streetIds.some(streetId => segment.alternateStreetIds?.includes(streetId)))
       .reduce((current, contender) => {
-      contender.distance = turf.pointToLineDistance(feature.geometry, contender.geometry);
-      return current.distance < contender.distance ? current : contender;
-    }, { distance: Infinity });
-    return nearestSegment.distance == Infinity ? null : nearestSegment;
+        const distance = turf.pointToLineDistance(feature.geometry, contender.geometry);
+        return current.distance < distance ? current : { segment: contender, distance };
+      }, { segment: null, distance: Infinity });
+    return best.segment;
   }
   return null;
 }
 
 /**
- * Check if a house number is already added to the map
- * @param {Object} feature - The feature to check
- * @returns {boolean} - True if house number is already added
+ * Check if a feature's house number exists in a given street->numbers Map
  */
-function isHouseNumberAlreadyAdded(feature) {
-  if (!feature.properties || !feature.properties.number) {
+function hasNumberInMap(numberMap, feature) {
+  if (!feature?.properties?.number) {
     return false;
   }
-  
+
   const simplifiedNumber = simplifyNumber(feature.properties.number);
-  
+
   // If feature has a street name (attribute was selected during import),
   // only check if this specific street+number combo exists
   if (feature.properties.street && feature.properties.street.trim() !== '') {
     const normalizedStreet = normalizeNepalStreetName(feature.properties.street).toLowerCase();
-    return streetNumbers.has(normalizedStreet) && streetNumbers.get(normalizedStreet).has(simplifiedNumber);
+    return numberMap.has(normalizedStreet) && numberMap.get(normalizedStreet).has(simplifiedNumber);
   }
-  
+
   // If no street name (attribute not selected during import),
   // check if the number exists in ANY street
-  for (const [street, numbers] of streetNumbers.entries()) {
+  for (const [, numbers] of numberMap.entries()) {
     if (numbers.has(simplifiedNumber)) {
       return true;
     }
   }
-  
+
+  return false;
+}
+
+/**
+ * Check if a house number is already added to the map (as a segment HN or as an RPP)
+ * @param {Object} feature - The feature to check
+ * @returns {boolean} - True if house number is already added
+ */
+function isHouseNumberAlreadyAdded(feature) {
+  if (hasNumberInMap(streetNumbers, feature)) {
+    return true;
+  }
+  if (isRppDuplicateCheckEnabled() && hasNumberInMap(rppNumbers, feature)) {
+    return true;
+  }
   return false;
 }
 
@@ -2943,6 +4051,14 @@ scriptupdatemonitor();
 })();
   
   /* Changelog:
+ Version 1.2.8.0: - 2026-12-27
+- Migrated to WME SDK async mode (`mode: 'async'`) and fixed `wme-ready` startup race condition.
+- Replaced legacy `W.model` usage in `rebuildStreetNumbers()` with pure-SDK `fetchHouseNumbers()` over viewport segments, and added `wme-house-number-updated` resync.
+- Added RPP support: toggle between HN Mode and RPP Mode via the sidebar or a custom WME shortcut key, and detect existing RPPs to prevent duplicate additions (with a sidebar notice + quick-enable button if Places layer is off).
+- Redesigned sidebar panel, offset dialog, and attribute import modal using WME light/dark theme CSS tokens (`wme-ui`).
+- Integrated `WME Key Codes` for shortcut binding (defaults to unassigned `null` so users can choose their own shortcut in WME Settings).
+- Updated KML/KMZ/GML/GPX/ZIP parser integrations (native `dropElevation` + `rfc7946Winding` in GeoKMLer v3, KMZ null-guard, multi-shapefile ZIP support in GeoSHPer).
+- Fixed street name normalization consistency across `selectedStreetNames` and `streetNames`, and removed dead `Repository` grid scaffolding and unused code.
  Version 1.2.7.4: - 2026-02-17
 - Added display of version number in script tab<br>
 - Minor bug fixes<br>
