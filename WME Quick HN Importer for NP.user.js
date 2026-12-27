@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         WME Quick HN Importer for NP
+// @name         WME Quick HN RPP Importer for NP
 // @namespace    https://greasyfork.org/users/1087400
 // @version      1.2.8.5
 // @description  Quickly add house numbers based on open data sources of house numbers. Supports loading from URLs and file formats: GeoJSON, KML, KMZ, GML, GPX, WKT, ZIP (Shapefile)
@@ -30,13 +30,14 @@
 // Original Author: Glodenox (https://greasyfork.org/en/scripts/421430-wme-quick-hn-importer) and JS55CT for WME GEOFILE (https://greasyfork.org/en/scripts/540764-wme-geofile) script. Modified by kid4rm90s for Quick HN Importer for Nepal with additional features.
 (function main() {
   ('use strict');
-  const updateMessage = `<strong>✨New in v1.2.8.0:</strong><br>
+  const updateMessage = `<strong>✨New in v1.2.8.5:</strong><br>
 - ⚡Migrated to WME SDK async mode (<code>mode: 'async'</code>) and removed all legacy <code>W.model</code> usage via <code>fetchHouseNumbers</code>.<br>
-- 🏡Added RPP support: toggle between <b>HN Mode</b> and <b>RPP Mode</b> from the sidebar or via a custom WME shortcut key, plus automatic RPP duplicate detection.<br>
+- 🏡Added full <b>RPP</b> support with <b>HN / RPP / Auto</b> add modes (sidebar + shortcut): Auto mode creates HNs for plain/hyphenated numbers (<code>10</code>, <code>261-1</code>) and RPPs for slash numbers (<code>301/60-1</code>, <code>200/1</code>), including in Autofill.<br>
+- 📍RPP entry points automatically snap to the nearest segment (including non-drivable segments) via Turf.js, with optional auto-lock rank (L1–L6) and RPP-only duplicate detection.<br>
+- 👁️Added a WME Layer Switcher checkbox for this layer, Residential Places layer check/quick-enable, and click-through transparent circles behind added RPPs.<br>
 - 🎨Redesigned sidebar, offset dialog, and import modal with WME light/dark theme tokens.<br>
-- ⌨️Integrated <code>WME Key Codes</code> (default shortcut unassigned so you can set your own in WME Settings).<br>
-- 📦Improved KML/KMZ/GML/GPX and multi-shapefile ZIP parsing with updated Geo* libraries.<br>
-- 🧹Fixed street name normalization consistency for highlighting &amp; autocomplete.<br>
+- ⌨️Integrated <code>WME Key Codes</code> (shortcuts default to unassigned so you can set your own in WME Settings).<br>
+- 📦Improved KML/KMZ/GML/GPX and multi-shapefile ZIP parsing, plus consistent street name normalization.<br>
 <br>
 <strong>If you like this script, please consider rating it on GreasyFork!</strong>`;
   const scriptName = GM_info.script.name;
@@ -4051,12 +4052,18 @@ scriptupdatemonitor();
 })();
   
   /* Changelog:
- Version 1.2.8.0: - 2026-12-27
+ Version 1.2.8.5: - 2026-12-27 (changes since v1.2.7.8)
 - Migrated to WME SDK async mode (`mode: 'async'`) and fixed `wme-ready` startup race condition.
 - Replaced legacy `W.model` usage in `rebuildStreetNumbers()` with pure-SDK `fetchHouseNumbers()` over viewport segments, and added `wme-house-number-updated` resync.
-- Added RPP support: toggle between HN Mode and RPP Mode via the sidebar or a custom WME shortcut key, and detect existing RPPs to prevent duplicate additions (with a sidebar notice + quick-enable button if Places layer is off).
+- Added full RPP (Residential Point Place) support:
+  - HN / RPP / Auto add mode toggle in the sidebar and via a custom WME keyboard shortcut (applies to click-to-add and Autofill).
+  - Auto mode detects plain/hyphenated numbers (`1`, `10`, `261-1`) as HNs and slash-separated numbers (`301/60-1`, `200/1`) as RPPs, with tooltip preview.
+  - Snaps newly created RPP navigation/entry points to the nearest segment (including non-drivable segments) via Turf.js.
+  - Added optional auto-lock rank (`L1`–`L6`, clamped to editor rank) for newly added RPPs.
+  - Added RPP-only duplicate detection (`isResidential === true`), Residential Places sub-layer (`#layer-switcher-item_residential_places`) check with one-click enable button, and click-through transparent circles behind added RPPs (with optional "Hide already-added RPP circles" toggle, off by default).
+- Added a WME Layer Switcher checkbox (`Quick HN importer for NP`) to toggle the script's layer easily.
 - Redesigned sidebar panel, offset dialog, and attribute import modal using WME light/dark theme CSS tokens (`wme-ui`).
-- Integrated `WME Key Codes` for shortcut binding (defaults to unassigned `null` so users can choose their own shortcut in WME Settings).
+- Integrated `WME Key Codes` for shortcut binding and persistence (shortcuts default to unassigned `null` so users can configure their own in WME Settings).
 - Updated KML/KMZ/GML/GPX/ZIP parser integrations (native `dropElevation` + `rfc7946Winding` in GeoKMLer v3, KMZ null-guard, multi-shapefile ZIP support in GeoSHPer).
 - Fixed street name normalization consistency across `selectedStreetNames` and `streetNames`, and removed dead `Repository` grid scaffolding and unused code.
  Version 1.2.7.4: - 2026-02-17
